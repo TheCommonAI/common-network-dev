@@ -1308,7 +1308,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--local-front", metavar="N|auto|on", default=None,
                    help=f"also hold the first N layers (a stage boundary; on = the first stage) and run them in the chat client, so the "
                         f"prompt never leaves this machine and the first network hop is gone; auto = only if this machine is fast "
-                        f"and has the memory. Default off (or set {localfront.ENV})")
+                        f"and has the memory. Default auto (or set {localfront.ENV}; 0 turns it off)")
     p.add_argument("--identity-dir", type=Path, help="where this peer's key lives (default: ~/.common-network/net/<network>)")
     p.add_argument("--stub", action="store_true", help="serve an identity block with no weights (tests)")
     p.add_argument("--no-tunnel", action="store_true", help="do not open a tunnel; publish --advertise or the loopback URL")

@@ -44,9 +44,14 @@ def parse_setting(value) -> str | int | None:
     raise FrontConfigError(f"--local-front wants a layer count, auto or off, got {value!r}")
 
 
+DEFAULT_SETTING = "auto"   # the front runs by default where this machine is fast enough and has the memory for it
+
+
 def setting_from(arg, environ=None):
-    """The flag wins over COMMONNET_LOCAL_FRONT; both absent means off."""
+    """The flag wins over COMMONNET_LOCAL_FRONT; both absent means auto (the default); 0 or off means off."""
     env = os.environ if environ is None else environ
+    if arg is None and ENV not in env:
+        return DEFAULT_SETTING
     return parse_setting(arg if arg is not None else env.get(ENV))
 
 

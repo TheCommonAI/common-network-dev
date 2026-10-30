@@ -158,6 +158,83 @@ class TorchDrafter:
         return out
 
 
+class FrontDrafter:
+    """This machine's own first layers [0, F) (the local front) read through the client's final norm and head: the
+    logit lens on layer F. Its KV cache follows the accepted text, like MlxDrafter. Used two ways: propose() drafts
+    from the front alone, and check() vets another drafter's tokens, costing local compute only and no network hop."""
+
+    def __init__(self, front, logits):
+        self.front, self.logits = front, logits   # logits(hidden) -> (1, T, vocab), the client's norm and head
+        self.session = None
+        self._toks: list[int] = []
+
+    def reset(self) -> None:
+        if self.session is not None:
+            self.front.close(self.session)
+        self.session = uuid.uuid4().hex
+        self._toks = []
+
+    def _sync(self, context: list[int]) -> list[int]:
+        """Roll the front's cache back to the part of it that matches context; return the tokens still to feed."""
+        if self.session is None:
+            self.reset()
+        common = 0
+        for a, b in zip(self._toks, context):
+            if a != b:
+                break
+            common += 1
+        common = min(common, len(context) - 1)       # always feed at least the last context token
+        if common < len(self._toks):
+            self.front.truncate(self.session, common)
+            del self._toks[common:]
+        return list(context[common:])
+
+    def propose(self, context: list[int], k: int) -> list[int]:
+        feed = self._sync(context)
+        out: list[int] = []
+        for _ in range(k):
+            hidden = self.front.forward(self.session, feed, len(self._toks))
+            self._toks.extend(feed)
+            nxt = int(self.logits(hidden[:, -1:])[0, -1].argmax())
+            out.append(nxt)
+            feed = [nxt]
+        return out
+
+    def check(self, context: list[int], drafts: list[int]) -> list[int]:
+        """Keep the drafts up to the first one the front's logit lens disagrees with, and replace that one with the
+        front's own token (the rest is dropped). One local pass over the context and the drafts. The network verifies
+        what comes back, so the output stays exact however good the front is."""
+        if not drafts:
+            return []
+        feed = self._sync(context) + list(drafts[:-1])
+        k = len(drafts)
+        hidden = self.front.forward(self.session, feed, len(self._toks))
+        self._toks.extend(feed)
+        preds = [int(t) for t in self.logits(hidden[:, -k:])[0].argmax(dim=-1).tolist()]
+        m = 0
+        while m < k and preds[m] == drafts[m]:
+            m += 1
+        keep = len(context) + m                      # the cache holds the context and the accepted drafts
+        if len(self._toks) > keep:
+            self.front.truncate(self.session, keep)
+            del self._toks[keep:]
+        return list(drafts[:m]) if m == k else list(drafts[:m]) + [preds[m]]
+
+
+class CombinedDrafter:
+    """Common Flash proposes k tokens and the local front checks them (FrontDrafter.check). Both run on this machine."""
+
+    def __init__(self, flash, front: FrontDrafter):
+        self.flash, self.front = flash, front
+
+    def reset(self) -> None:
+        self.flash.reset()
+        self.front.reset()
+
+    def propose(self, context: list[int], k: int) -> list[int]:
+        return self.front.check(context, self.flash.propose(context, k))
+
+
 def _truncate_all(client, endpoints, session_id: str, length: int) -> None:
     for ep in endpoints:
         client.transport.truncate(ep, session_id, length, defer=True)

@@ -51,6 +51,8 @@ CHAIN_CAPABILITY = "chain_v1"   # a hop that can verify drafts (chain_step with 
 def draft_enabled() -> bool:
     """COMMONNET_DRAFT=0 (or false/off/no) turns the default-on drafter off."""
     return os.environ.get("COMMONNET_DRAFT", "1").strip().lower() not in ("0", "false", "off", "no")
+
+
 DEFAULT_MAX_CONTEXT = 8192
 STOP_TOKENS = ("<|im_end|>", "<|endoftext|>")
 
@@ -140,6 +142,7 @@ class NetworkBackend:
     last_spec = None      # SpecStats of the last speculative request
     last_reason = None    # why the last request did not speculate (None when it did)
     last_k = 0
+    draft_note = "off"    # why speculation is off (or what is on), set in __init__
     _auto_failed = False
 
     def __init__(self, network, checkpoint: str | None = None, *, fmt: str = "mlx4", hidden_dtype=None,
@@ -246,8 +249,11 @@ class NetworkBackend:
         if temperature and temperature > 0:
             self.last_reason = "not greedy (temperature > 0): sampled requests do not speculate"
             return None
+        from commonnet.localfront import FRONT_NAME
         try:
             for i, ep in enumerate(endpoints):
+                if getattr(ep, "name", None) == FRONT_NAME:   # this machine's own layers: nothing to ask over the wire
+                    continue
                 if CHAIN_CAPABILITY not in transport.capabilities(ep):
                     name = ep.get("url") or ep.get("peer") if isinstance(ep, dict) else None
                     self.last_reason = f"hop {i}{' (' + str(name) + ')' if name else ''} lacks {CHAIN_CAPABILITY}"
@@ -261,8 +267,15 @@ class NetworkBackend:
             def build():
                 d, repo[0] = build_default_drafter(self.tokenizer)
                 return d
-            self.drafter = (self._drafter_factory or build)()
-            self.draft_note = f"on ({repo[0]}, k={self.draft_k})"
+            flash = (self._drafter_factory or build)()
+            front = getattr(transport, "local_front", None)
+            if front is None:   # no local front on this machine: Common Flash alone
+                self.drafter = flash
+                self.draft_note = f"on ({repo[0]}, k={self.draft_k})"
+            else:               # Common Flash proposes, this machine's first layers check each draft
+                from commonnet.speculative import CombinedDrafter, FrontDrafter
+                self.drafter = CombinedDrafter(flash, FrontDrafter(front, self.client._logits))
+                self.draft_note = f"on ({repo[0]} checked by the local front, layers 0-{front.end}, k={self.draft_k})"
             return self.drafter
         except Exception as e:   # mlx_lm missing, out of memory, tokenizer mismatch, no network...
             self._auto_failed = True

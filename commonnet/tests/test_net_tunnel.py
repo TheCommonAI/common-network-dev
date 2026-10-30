@@ -234,7 +234,8 @@ sys.path.insert(0, {repo!r})
 from commonnet.net import tunnel
 join = tunnel._join()
 def fake_start_tunnel(target_url, host_header):
-    proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(600)"])
+    proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(600)"],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     return proc, target_url
 join.start_tunnel = fake_start_tunnel
 sys.exit(tunnel.main({argv!r}))
