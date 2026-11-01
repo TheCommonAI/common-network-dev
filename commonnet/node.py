@@ -388,10 +388,14 @@ class Node:
                  status: StatusFile | None = None, status_s: float = STATUS_SECONDS,
                  api_port: int | None = None, api_backend=None, no_draft: bool = False,
                  fixed_window: tuple[int, int] | None = None,
-                 direct=None, state_dir=None, decider=None, gateway=None, local_front=None):
+                 direct=None, state_dir=None, decider=None, gateway=None, local_front=None,
+                 lan: bool = False, lan_address: str | None = None):
         # direct (a commonnet.direct.DirectConfig) turns on direct mode: DHT discovery, a TLS block server on a
         # public address, no tunnel unless the node proves unreachable. None (the default) changes nothing.
         self.direct, self.state_dir, self._decider = direct, state_dir, decider
+        # lan: serve on this machine's LAN address over TLS and find the other nodes on the LAN by multicast
+        # (commonnet/net/lan.py). lan_address overrides the address it detects. Off by default.
+        self.lan, self.lan_address, self._lan_beacon = bool(lan), lan_address, None
         # local_front (None | "auto" | "on" | a layer count): also hold layers [0, F) here and run them in the chat client's
         # process (commonnet/localfront.py). None, the default, changes nothing.
         self.local_front_setting = local_front
@@ -401,7 +405,7 @@ class Node:
         # gateway (a URL, or None): the rendezvous directory. Peers found there become seeds and DHT contacts, and this
         # node's record is announced there. Absent or failing, nothing changes.
         self.gateway = gateway.rstrip("/") if gateway else None
-        self._pinned = direct is not None or self.gateway is not None   # gossip may meet pinned https://IP peers
+        self._pinned = direct is not None or self.gateway is not None or self.lan   # gossip may meet pinned https://IP peers
         self._dir_records: list = []
         self._gw_check = None
         self.dht = None
@@ -591,6 +595,8 @@ class Node:
             return
         self._stop.set()
         self._leave.set()
+        if self._lan_beacon is not None:
+            self._lan_beacon.stop()
         with self._lock:
             self.state = "leaving"
             if self.phase != "error":
@@ -768,6 +774,8 @@ class Node:
 
     def _serve(self, window) -> None:
         block = self._make_block(window)
+        if self.lan and self._serve_lan(block):
+            return
         if self.direct is not None and self._serve_direct(block):
             return
         server = BlockServer(block, port=self.port, token=self.token, extra_handlers=self.handlers()).start()
@@ -849,6 +857,28 @@ class Node:
             self.log(f"could not list this node on the directory at {urlsplit(self.gateway).netloc}; "
                      "it will keep trying, and peers that reach it another way still see it")
         self._listed = listed
+
+    def _serve_lan(self, block) -> bool:
+        """LAN mode: serve over TLS on this machine's LAN address (pinned by fingerprint in the record) and find the other
+        nodes on the LAN by multicast. No tunnel and no dial-back: the LAN address is the address."""
+        from commonnet.net import lan as lan_mod
+        from commonnet.net import secure
+        if self.state_dir is None:
+            raise NodeError("LAN mode needs a state directory for the TLS certificate")
+        address = lan_mod.lan_address(self.lan_address)
+        cert, key, fp = secure.make_peer_cert(self.identity, self.state_dir)
+        ctx = secure.server_ssl_context(cert, key)
+        # Private addresses are accepted here on purpose: this is the LAN, and every chain hop is still token-checked.
+        server = BlockServer(block, "0.0.0.0", self.port, token=self.token, extra_handlers=self.handlers(),
+                             ssl_context=ctx, allow_chain_private=True).start()
+        with self._lock:
+            self._block, self.server = block, server
+            self.port = server.port
+            self.url, self.fp = f"https://{address}:{server.port}", fp
+            self.fpsig = secure.bind_fingerprint(self.identity, fp)
+        self._lan_beacon = lan_mod.LanBeacon(self.table, address, self_record=self.record).start()
+        self.log(f"mode: lan (https://{address}:{server.port}; the other nodes on this network are found by multicast)")
+        return True
 
     def _serve_direct(self, block) -> bool:
         """Serve `block` over TLS on a public address. False means unreachable and the tunnel should be used."""
@@ -1330,6 +1360,9 @@ def build_parser() -> argparse.ArgumentParser:
     d.add_argument("--external-port", type=int, metavar="N", help="the TCP port the internet uses to reach --port (default: the same)")
     d.add_argument("--dht-port", type=int, default=0, metavar="N", help="UDP port for the DHT (default: any; forward it so others can reach you)")
     d.add_argument("--no-tunnel-fallback", action="store_true", help="with --direct: refuse to start rather than use a tunnel when unreachable")
+    d.add_argument("--lan", action="store_true", help="LAN mode: serve on this machine's LAN address over TLS and find the other nodes on the "
+                   "same network by multicast. No tunnel, no seed, no port forward. Off by default")
+    d.add_argument("--lan-ip", metavar="IP", help="with --lan: the LAN address to serve on (default: the one the default route uses)")
     d.add_argument("--auto-direct", action="store_true", help="what plain `common join` passes: try a direct connection "
                    "(default ports TCP 7471 / UDP 7472, a free port if busy), verified by the gateway and the DHT, and use the "
                    "tunnel when that is not possible. Ignored with --direct or --no-tunnel")
@@ -1417,6 +1450,7 @@ def _main(args) -> int:
     # The rendezvous directory: COMMONNET_GATEWAY, else the production gateway. Stub (test) nodes use none unless named.
     gateway = mesh_directory.gateway_url(default=None if args.stub else mesh_directory.DEFAULT_GATEWAY)
     node = Node(manifest, seeds, identity, hardware, port=args.port, stub=args.stub, tunnel=not args.no_tunnel,
+                lan=args.lan, lan_address=args.lan_ip,
                 advertise=args.advertise, status=status, api_port=args.api, no_draft=args.no_draft, fixed_window=fixed_window,
                 direct=direct, state_dir=directory, gateway=gateway, local_front=local_front)
 

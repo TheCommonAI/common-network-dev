@@ -219,6 +219,11 @@ class NetworkBackend:
         self.client.transport = transport
         self.last_spec, self.last_reason, self.last_k = None, None, 0
         try:
+            from commonnet.localfront import LocalFront
+            front = getattr(transport, "local_front", None)
+            if isinstance(front, LocalFront) and not temperature and self.client._use_ids(endpoints):
+                yield from self._pipelined(endpoints, front, prompt_ids, max_tokens)
+                return
             drafter = self.drafter if self.drafter is not None else self._lazy_drafter(endpoints, transport, temperature)
             if drafter is None:
                 if self.last_reason is None:
@@ -234,6 +239,45 @@ class NetworkBackend:
                                                    stop_ids=self.stop_ids, stats=stats)
         finally:
             transport.shutdown()
+
+    _pipe = None          # the local front as the drafter, built on the first pipelined request
+    _pipe_gate = None     # the learned gate: it keeps learning across requests
+
+    def _pipelined(self, endpoints, front, prompt_ids, max_tokens):
+        """Greedy requests with the local front on: the pipeline (commonnet/pipeline.py). A retraction is yielded as
+        ("retract", count, tokens) for the reply to apply to the text it has already sent."""
+        from commonnet import speculative
+        from commonnet.optimistic import Gate, OptimisticSpeculator
+        from commonnet.pipeline import NetworkVerifier
+        if self._pipe is None:
+            self._pipe = speculative.FrontDrafter(front, self.client._logits)
+            self._pipe_gate = Gate(2)
+        self._pipe.reset()
+        run = OptimisticSpeculator(self._pipe.step, NetworkVerifier(self.client, endpoints), self._pipe_gate,
+                                   k=self.draft_k, depth=2, tau=0.0, workers=1)
+        self.last_spec, self.last_k = None, self.draft_k
+        # Run the stream to its end, so every block is verified and the last corrections land; send only what falls within
+        # max_tokens. `visible` follows the run's text event by event; the reply gets its first max_tokens.
+        limit, visible = max_tokens, []
+        try:
+            for event in run.stream(prompt_ids, max_tokens):
+                if event[0] == "emit":
+                    if event[1] in self.stop_ids:
+                        break
+                    visible.append(event[1])
+                    if len(visible) <= limit:
+                        yield event[1]
+                    continue
+                _, removed, fix = event
+                before = min(len(visible), limit)
+                keep = len(visible) - removed
+                del visible[keep:]
+                visible.extend(fix)
+                kept = min(keep, limit)
+                if before - kept or visible[kept:limit]:
+                    yield ("retract", before - kept, visible[kept:limit])
+        finally:
+            run.close()
 
     def _lazy_drafter(self, endpoints, transport, temperature):
         """The default-on drafter, or None for plain decoding. Never raises: any doubt means plain decoding.
@@ -498,13 +542,19 @@ def make_handler(backend, *, max_context: int = DEFAULT_MAX_CONTEXT):
             return "length" if (count >= req["max_tokens"] and not stopped) else "stop"
 
         def _plain_reply(self, stream, prompt_ids, req, model):
-            text = TextStream(backend.tokenizer)
-            pieces, count = [], 0
+            ids = []
             try:
-                for token_id in stream:
-                    count += 1
-                    pieces.append(text.push(token_id))
+                for item in stream:
+                    if isinstance(item, tuple):
+                        _, removed, fix = item
+                        del ids[len(ids) - removed:]
+                        ids.extend(fix)
+                    else:
+                        ids.append(item)
+                text = TextStream(backend.tokenizer)
+                pieces = [text.push(token_id) for token_id in ids]
                 pieces.append(text.flush())
+                count = len(ids)
             except Exception as e:
                 stream.close()
                 err = _classify(e)
@@ -539,9 +589,23 @@ def make_handler(backend, *, max_context: int = DEFAULT_MAX_CONTEXT):
             text, count = TextStream(backend.tokenizer), 0
             try:
                 send(chunk({"role": "assistant", "content": ""}))
-                for token_id in ([] if first is _END else itertools.chain([first], stream)):
+                shown_ids = []
+                for item in ([] if first is _END else itertools.chain([first], stream)):
+                    if isinstance(item, tuple):
+                        # the network corrected text already sent: send the whole corrected reply, and rebuild the
+                        # decoder from the corrected ids so later pieces continue from there
+                        _, removed, fix = item
+                        del shown_ids[len(shown_ids) - removed:]
+                        shown_ids.extend(fix)
+                        count = len(shown_ids)
+                        send(chunk({"replace": backend.tokenizer.decode(shown_ids)}))
+                        text = TextStream(backend.tokenizer)
+                        for token_id in shown_ids:
+                            text.push(token_id)
+                        continue
                     count += 1
-                    piece = text.push(token_id)
+                    shown_ids.append(item)
+                    piece = text.push(item)
                     if piece:
                         send(chunk({"content": piece}))
                 tail = text.flush()

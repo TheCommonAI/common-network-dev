@@ -72,21 +72,22 @@ class OptimisticSpeculator:
             ctx.append(guess)
         return drafts, feats
 
-    def run(self, prompt, max_new: int) -> list:
+    def stream(self, prompt, max_new: int):
+        """Yield the events as they happen: ("emit", token) when a draft is shown, ("retract", count, tokens) when a
+        wrong block is cut back. Replaying them in order gives the shown text."""
         shown: list = []
         pending: deque = deque()
-
-        def emit(tokens):
-            for t in tokens:
-                shown.append(t)
-                self.events.append(("emit", t))
-
+        ahead = 1   # blocks allowed in flight: one, until a block is accepted in full (a rejected block would waste the next)
         while True:
-            while len(pending) < self.depth and len(shown) < max_new:
+            while len(pending) < ahead and len(shown) < max_new:
                 drafts, feats = self._draft(list(prompt) + shown)
                 block = _Block(start=len(shown), drafts=drafts, feats=feats,
                                future=self.pool.submit(self.verify, list(prompt) + shown, list(drafts)))
-                emit(drafts)
+                for token in drafts:
+                    shown.append(token)
+                    event = ("emit", token)
+                    self.events.append(event)
+                    yield event
                 pending.append(block)
                 self.stats["blocks"] += 1
                 self.stats["drafted"] += len(drafts)
@@ -100,15 +101,34 @@ class OptimisticSpeculator:
             for i in range(min(m + 1, len(block.drafts))):
                 self.gate.update(block.feats[i], accepted=(i < m))
             self.stats["accepted"] += m
+            ahead = self.depth if m == len(block.drafts) else 1
             if m < len(block.drafts):
                 keep = block.start + m
                 removed = len(shown) - keep
                 fix = [truth[m]]
                 del shown[keep:]
                 shown.extend(fix)
-                self.events.append(("retract", removed, fix))
+                event = ("retract", removed, fix)
+                self.events.append(event)
                 self.stats["retractions"] += 1
                 for later in pending:
                     later.future.cancel()
                 pending.clear()
-        return shown[:max_new]
+                yield event
+
+    def run(self, prompt, max_new: int) -> list:
+        """The shown text once generation is done: the replay of stream()."""
+        return replay(self.stream(prompt, max_new))[:max_new]
+
+
+def replay(events) -> list:
+    """The shown text that a sequence of stream() events leaves behind."""
+    out: list = []
+    for event in events:
+        if event[0] == "emit":
+            out.append(event[1])
+        else:
+            _, removed, added = event
+            del out[len(out) - removed:]
+            out.extend(added)
+    return out

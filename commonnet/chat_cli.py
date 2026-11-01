@@ -16,13 +16,16 @@ import urllib.request
 DEFAULT_URL = "http://127.0.0.1:11441"
 
 
-def stream_reply(url: str, messages: list, max_tokens: int, temperature: float, out=sys.stdout) -> str:
-    """Post the conversation and write each piece of the reply to `out` as it arrives. Returns the whole reply."""
+def stream_reply(url: str, messages: list, max_tokens: int, temperature: float, out=sys.stdout, prefix: str = "") -> str:
+    """Post the conversation and write each piece of the reply to `out` as it arrives. Returns the whole reply.
+
+    A {"replace": text} delta is a correction: the network changed text already shown, so the line is redrawn with
+    `prefix` and the corrected text."""
     body = json.dumps({"messages": messages, "max_tokens": max_tokens, "temperature": temperature,
                        "stream": True}).encode("utf-8")
     request = urllib.request.Request(url.rstrip("/") + "/v1/chat/completions", data=body,
                                      headers={"Content-Type": "application/json"})
-    pieces = []
+    current = ""
     with urllib.request.urlopen(request, timeout=600) as response:
         for raw in response:
             line = raw.decode("utf-8", "replace").strip()
@@ -35,13 +38,19 @@ def stream_reply(url: str, messages: list, max_tokens: int, temperature: float, 
             if "error" in event:
                 raise RuntimeError(str(event["error"]))
             for choice in event.get("choices", []):
-                piece = (choice.get("delta") or {}).get("content")
+                delta = choice.get("delta") or {}
+                if "replace" in delta:
+                    current = delta["replace"] or ""
+                    out.write("\r\x1b[2K" + prefix + current)
+                    out.flush()
+                    continue
+                piece = delta.get("content")
                 if piece:
-                    pieces.append(piece)
+                    current += piece
                     out.write(piece)
                     out.flush()
     out.write("\n")
-    return "".join(pieces)
+    return current
 
 
 def main(argv=None) -> int:
@@ -70,7 +79,7 @@ def main(argv=None) -> int:
         messages.append({"role": "user", "content": text})
         print("network> ", end="", flush=True)
         try:
-            reply = stream_reply(args.url, messages, args.max_tokens, args.temperature)
+            reply = stream_reply(args.url, messages, args.max_tokens, args.temperature, prefix="network> ")
         except (urllib.error.URLError, OSError, RuntimeError) as error:
             print(f"\n[error] {error}")
             messages.pop()

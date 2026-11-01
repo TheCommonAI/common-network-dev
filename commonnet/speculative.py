@@ -200,6 +200,16 @@ class FrontDrafter:
             feed = [nxt]
         return out
 
+    def step(self, ctx: list[int]):
+        """The front's next-token guess after ctx, and the gate's features for it: [its confidence, 1.0].
+        Keeps the front's cache in step with ctx, so each call feeds only what is new."""
+        feed = self._sync(ctx)
+        hidden = self.front.forward(self.session, feed, len(self._toks))
+        self._toks.extend(feed)
+        probs = torch.softmax(self.logits(hidden[:, -1:])[0, -1].float(), dim=-1)
+        pmax, guess = probs.max(dim=-1)
+        return int(guess), [float(pmax), 1.0]
+
     def check(self, context: list[int], drafts: list[int]) -> list[int]:
         """Keep the drafts up to the first one the front's logit lens disagrees with, and replace that one with the
         front's own token (the rest is dropped). One local pass over the context and the drafts. The network verifies
