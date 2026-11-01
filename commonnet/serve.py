@@ -219,11 +219,15 @@ class NetworkBackend:
         self.client.transport = transport
         self.last_spec, self.last_reason, self.last_k = None, None, 0
         try:
-            from commonnet.localfront import LocalFront
-            front = getattr(transport, "local_front", None)
-            if isinstance(front, LocalFront) and not temperature and self.client._use_ids(endpoints):
-                yield from self._pipelined(endpoints, front, prompt_ids, max_tokens)
-                return
+            if not temperature and self.auto_draft and not self._pipe_failed and self.client._use_ids(endpoints):
+                try:
+                    self._ensure_pipe()
+                except Exception as e:   # no drafter model here: the other paths still answer
+                    self._pipe_failed = True
+                    self.draft_note = f"off: {type(e).__name__}: {e}"[:300]
+                else:
+                    yield from self._pipelined(endpoints, prompt_ids, max_tokens)
+                    return
             drafter = self.drafter if self.drafter is not None else self._lazy_drafter(endpoints, transport, temperature)
             if drafter is None:
                 if self.last_reason is None:
@@ -240,20 +244,27 @@ class NetworkBackend:
         finally:
             transport.shutdown()
 
-    _pipe = None          # the local front as the drafter, built on the first pipelined request
+    _pipe = None          # the Common Flash drafter as the pipeline's proposer, built on the first greedy request
     _pipe_gate = None     # the learned gate: it keeps learning across requests
+    _pipe_failed = False
 
-    def _pipelined(self, endpoints, front, prompt_ids, max_tokens):
-        """Greedy requests with the local front on: the pipeline (commonnet/pipeline.py). A retraction is yielded as
-        ("retract", count, tokens) for the reply to apply to the text it has already sent."""
-        from commonnet import speculative
-        from commonnet.optimistic import Gate, OptimisticSpeculator
-        from commonnet.pipeline import NetworkVerifier
+    def _ensure_pipe(self):
         if self._pipe is None:
-            self._pipe = speculative.FrontDrafter(front, self.client._logits)
+            from commonnet.optimistic import Gate
+            from commonnet.speculative import FlashStep
+            self._pipe = FlashStep(DEFAULT_DRAFT, target_tokenizer=self.tokenizer)
             self._pipe_gate = Gate(2)
-        self._pipe.reset()
-        run = OptimisticSpeculator(self._pipe.step, NetworkVerifier(self.client, endpoints), self._pipe_gate,
+        return self._pipe
+
+    def _pipelined(self, endpoints, prompt_ids, max_tokens):
+        """Greedy requests: the pipeline (commonnet/pipeline.py), Common Flash proposing and the gate learning from the
+        network's answers. A retraction is yielded as ("retract", count, tokens) for the reply to apply to the text it
+        has already sent."""
+        from commonnet.optimistic import OptimisticSpeculator
+        from commonnet.pipeline import NetworkVerifier
+        proposer = self._ensure_pipe()
+        proposer.reset()
+        run = OptimisticSpeculator(proposer.step, NetworkVerifier(self.client, endpoints), self._pipe_gate,
                                    k=self.draft_k, depth=2, tau=0.0, workers=1)
         self.last_spec, self.last_k = None, self.draft_k
         # Run the stream to its end, so every block is verified and the last corrections land; send only what falls within

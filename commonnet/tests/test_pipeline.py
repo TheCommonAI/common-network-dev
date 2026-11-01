@@ -62,9 +62,11 @@ class PipelineTests(unittest.TestCase):
         from commonnet.optimistic import replay as replay_events
         from commonnet.serve import NetworkBackend
         backend = NetworkBackend.__new__(NetworkBackend)   # the serving path only needs these attributes
+        from commonnet.optimistic import Gate
         backend.client, backend.draft_k, backend.stop_ids = self.client, 4, []
+        backend._pipe, backend._pipe_gate = self.front, Gate(2)   # the front stands in for the Flash proposer
         plain = list(self.client.generate_stream(self.eps, PROMPT, 30, temperature=0.0))
-        items = list(backend._pipelined(self.eps, self.front.front, PROMPT, 30))
+        items = list(backend._pipelined(self.eps, PROMPT, 30))
         events = [("emit", x) if isinstance(x, int) else x for x in items]
         self.assertEqual(replay_events(events)[:30], plain)
 

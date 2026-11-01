@@ -106,6 +106,31 @@ class MlxDrafter:
         return out
 
 
+class FlashStep(MlxDrafter):
+    """The Common Flash drafter as a proposer for the pipeline: the next greedy token after a context and its confidence
+    (the gate's feature), with the same cache that follows the accepted text as MlxDrafter.propose."""
+
+    def step(self, ctx: list[int]):
+        import mlx.core as mx
+        from mlx_lm.models.cache import trim_prompt_cache
+        if self._cache is None:
+            self.reset()
+        common = 0
+        for a, b in zip(self._toks, ctx):
+            if a != b:
+                break
+            common += 1
+        common = min(common, len(ctx) - 1)           # always feed at least the last context token
+        if common < len(self._toks):
+            trim_prompt_cache(self._cache, len(self._toks) - common)
+            del self._toks[common:]
+        feed = list(ctx[common:])
+        logits = self.model(mx.array([feed]), cache=self._cache)[0, -1]
+        self._toks.extend(feed)
+        probs = mx.softmax(logits.astype(mx.float32))
+        return int(mx.argmax(logits).item()), [float(mx.max(probs).item()), 1.0]
+
+
 class TorchDrafter:
     """A small transformers model (CUDA bf16 if available, else CPU float32), greedy, KV cache that follows accepted text."""
 
