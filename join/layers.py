@@ -38,7 +38,7 @@ import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 
-REPO = "TheCommonAI/common-network"
+REPO = "TheCommonAI/common-network-dev"
 HOME_DIR = Path(os.environ.get("COMMON_NETWORK_HOME") or Path.home() / ".common-network")
 RUNTIME_VENV = HOME_DIR / "runtime-venv"
 SOURCE_DIR = HOME_DIR / "commonnet-src"
