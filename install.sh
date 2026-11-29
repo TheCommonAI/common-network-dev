@@ -112,6 +112,7 @@ chmod +x "$INSTALL_DIR/common.py"
 
 write_wrapper "$INSTALL_DIR/common.py" "$BIN_DIR/common"
 ln -sf "$BIN_DIR/common" "$BIN_DIR/cmn"
+ln -sf "$BIN_DIR/common" "$BIN_DIR/common-dev"
 
 # --- common-join (needs cloudflared; fetches its own runtime and weights) ---
 JOIN_INSTALLED=0
@@ -179,9 +180,9 @@ fi
 echo ""
 echo "Common v0.5.2 Beta is installed. Open a new terminal, then run:"
 echo ""
-echo "    common join --check  # can this machine join? checks only"
+echo "    common-dev join --check  # can this machine join? checks only"
 if [ "$JOIN_INSTALLED" = "1" ]; then
-  echo "    common join          # start your background node and tray"
+  echo "    common-dev join          # start your background node and tray"
   echo "    common ask \"...\"     # ask the network (needs join running)"
   echo ""
   echo "(The first join sets up a private Python environment and downloads"
