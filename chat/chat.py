@@ -4,7 +4,7 @@
 The Common Network (v0.5.2 Beta).
 
 Copyright (C) 2026 Common AI Inc. Licensed under AGPL-3.0; see LICENSE at
-https://github.com/TheCommonAI/common-network. This program comes with
+https://github.com/TheCommonAI/common-network-dev. This program comes with
 ABSOLUTELY NO WARRANTY.
 
 Usage:
@@ -34,7 +34,7 @@ from pathlib import Path
 VERSION = "0.5.2"
 RELEASE = "The Common Network"
 DEFAULT_GATEWAY = "https://gateway-production-b820.up.railway.app"
-REPO = "TheCommonAI/common-network"
+REPO = "TheCommonAI/common-network-dev"
 UPDATE_URL = f"https://raw.githubusercontent.com/{REPO}/main/chat/chat.py"
 
 # Which program is asking, reported to the gateway as X-Common-Client.
