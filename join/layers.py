@@ -595,9 +595,6 @@ def ensure_source(env=None, ref: str | None = None, dest: Path = SOURCE_DIR, url
     given = env.get("COMMONNET_SRC")
     if given:
         return _check_package(Path(given).expanduser())
-    checkout = Path(__file__).resolve().parent.parent
-    if (checkout / "commonnet" / "node.py").is_file():
-        return _check_package(checkout)
     ref = ref or env.get("COMMONNET_REF") or DEFAULT_REF
     marker = dest / ".ref"
     if (dest / "commonnet" / "node.py").is_file() and marker.is_file() and marker.read_text().strip() == ref \

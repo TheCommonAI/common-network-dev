@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """COMMON. — the commons, belonging to everyone and no one.
 
-The Common Network (v0.5.1 Beta).
+The Common Network (v0.5.2 Beta).
 
 Copyright (C) 2026 Common AI Inc. Licensed under AGPL-3.0; see LICENSE at
 https://github.com/TheCommonAI/common-network. This program comes with
@@ -18,6 +18,9 @@ Usage:
     common                         then type /benchmark to send ten measured prompts in sequence
     common peers                   who else is on the network right now
     common status                  this node: health, layers, requests served
+    common waitlist join           register this installation for the Adelaide launch
+    common waitlist                show progress towards 40 installations
+    common waitlist --watch        wait for the Adelaide launch to open
     common leave                   take this machine off the network
     common privacy                 what the network keeps, and what it doesn't
     common report [note]           an answer was bad: send the evidence (only after you approve it)
@@ -92,7 +95,7 @@ except ImportError:  # pragma: no cover - Windows
 # This CLI only reads it.
 IDENTITY_PATH = Path.home() / ".common-network" / "identity.json"
 
-VERSION = "0.5.1"
+VERSION = "0.5.2"
 RELEASE = "The Common Network"
 DEFAULT_GATEWAY = "https://gateway-production-b820.up.railway.app"
 REPO = "TheCommonAI/common-network"
@@ -347,6 +350,196 @@ def http_json(method: str, url: str, body: dict | None = None, headers: dict | N
         req.add_header("Content-Type", "application/json")
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         return json.loads(resp.read().decode())
+
+
+# --- Adelaide install waitlist ----------------------------------------------
+
+WAITLIST_URL = "https://commonai.com.au/waitlist-api"
+WAITLIST_TARGET = 40
+
+
+class WaitlistError(Exception):
+    pass
+
+
+def _waitlist_state() -> dict:
+    try:
+        state = json.loads((INSTALL_DIR / "waitlist.json").read_text(encoding="utf-8"))
+        return state if isinstance(state, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _save_waitlist_state(**updates) -> None:
+    state = {**_waitlist_state(), **updates}
+    INSTALL_DIR.mkdir(parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(prefix=".waitlist-", dir=INSTALL_DIR)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(state, handle)
+        os.replace(name, INSTALL_DIR / "waitlist.json")
+    finally:
+        try:
+            os.unlink(name)
+        except FileNotFoundError:
+            pass
+
+
+def _waitlist_enrolled() -> bool:
+    # The same ID is used by the website wrapper, so its existing installations
+    # gain the native launch check when their CLI updates.
+    return (INSTALL_DIR / "waitlist-installation-id").exists()
+
+
+def _waitlist_request(method: str, suffix: str = "", body: dict | None = None) -> dict:
+    try:
+        answer = http_json(method, WAITLIST_URL + suffix, body, timeout=15, client=False)
+    except urllib.error.HTTPError as error:
+        if error.code == 403:
+            raise WaitlistError("Couldn’t confirm your launch area. Check your local connection and try again.") from None
+        raise WaitlistError("The waitlist is temporarily unavailable. Try `common waitlist join` again shortly.") from None
+    except (OSError, ValueError, urllib.error.URLError):
+        raise WaitlistError("Couldn’t reach the waitlist. Your installation is kept; try again when you’re online.") from None
+    if not isinstance(answer, dict):
+        raise WaitlistError("The waitlist returned an invalid response. Please try again shortly.")
+    return answer
+
+
+def _waitlist_status() -> dict:
+    region = _waitlist_state().get("region", "adelaide" if _waitlist_enrolled() else None)
+    suffix = "?area=" + urllib.parse.quote(region, safe="") if isinstance(region, str) and re.fullmatch(r"adelaide|country-[a-z]{2}|us-[a-z]{2}", region) else ""
+    identity = INSTALL_DIR / "waitlist-installation-id"
+    if identity.exists():
+        installation_id = identity.read_text(encoding="utf-8-sig").strip()
+        if re.fullmatch(r"[a-f0-9]{32}", installation_id):
+            suffix += ("&" if suffix else "?") + "installationId=" + installation_id
+    status = _waitlist_request("GET", suffix)
+    count = status.get("installations")
+    if (type(count) is not int or count < 0 or status.get("target") != WAITLIST_TARGET
+            or type(status.get("open")) is not bool or status["open"] != (count >= WAITLIST_TARGET)):
+        raise WaitlistError("The waitlist returned an invalid count. Please try again shortly.")
+    if status["open"] and _waitlist_enrolled():
+        _save_waitlist_state(launch_open=True)
+    return status
+
+
+def _register_waitlist(ticket: str | None = None) -> dict:
+    INSTALL_DIR.mkdir(parents=True, exist_ok=True)
+    identity = INSTALL_DIR / "waitlist-installation-id"
+    try:
+        fd = os.open(identity, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError:
+        pass
+    else:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(secrets.token_hex(16))
+    installation_id = identity.read_text(encoding="utf-8-sig").strip()
+    if not re.fullmatch(r"[a-f0-9]{32}", installation_id):
+        raise WaitlistError("The saved installation ID is invalid. It has been kept unchanged.")
+    if ticket is None:
+        ticket = _waitlist_request("GET", "/ticket").get("ticket")
+    if not isinstance(ticket, str) or not re.fullmatch(r"[a-f0-9]{64}", ticket):
+        raise WaitlistError("Couldn’t obtain an install ticket. Try `common waitlist join` again.")
+    result = _waitlist_request("POST", body={"installationId": installation_id, "ticket": ticket})
+    if result.get("ok") is not True:
+        raise WaitlistError("Your installation could not be counted. Try `common waitlist join` again.")
+    # Use the validated status endpoint rather than trusting an arbitrary POST
+    # response to unlock the network. Never save the one-use ticket.
+    _save_waitlist_state(registered=True, region=result.get("region", "adelaide"), area=result.get("area", "Adelaide"))
+    return _waitlist_status()
+
+
+def _print_waitlist_welcome(status: dict, as_json: bool = False) -> None:
+    remaining = max(0, WAITLIST_TARGET - status["installations"])
+    area = status.get("area", "Adelaide")
+    message = (
+        f"You've joined the waitlist for {area}! Once we reach 40 people, the network will be open for usage. "
+        f"We only need {remaining} more users until we can open the network in {area}. "
+        "Please make sure to install common on any other devices, and get your friends, family and co-workers "
+        "to contribute to AI for the people. Let's reopen the commons, together."
+    )
+    if as_json:
+        print(json.dumps({"waitlist": status.get("region", "adelaide"), "area": area, "registered": True, "joined": True, "installations": status["installations"],
+                          "target": WAITLIST_TARGET, "remaining": remaining, "open": status["open"],
+                          "message": message}))
+    else:
+        print(message)
+
+
+def _waitlist_join_ready(as_json: bool = False, *, defer_launch: bool = False) -> bool:
+    """Normal join enrols eligible Adelaide installations without a second command."""
+    if not _waitlist_enrolled():
+        try:
+            status = _waitlist_status()
+        except WaitlistError as error:
+            # An unknown location must not accidentally bypass the Adelaide launch.
+            if as_json:
+                print(json.dumps({"waitlist": "adelaide", "error": str(error)}))
+            else:
+                print(str(error), file=sys.stderr)
+            return False
+        if status.get("eligible") is not True:
+            message = "Couldn’t determine your launch area. Connect locally and run common join again."
+            print(json.dumps({"error": message}) if as_json else message)
+            return False
+        try:
+            status = _register_waitlist()
+            _print_waitlist_welcome(status, as_json)
+            return defer_launch or status["open"]
+        except (WaitlistError, OSError) as error:
+            if as_json:
+                print(json.dumps({"waitlist": "adelaide", "error": str(error)}))
+            else:
+                print(str(error), file=sys.stderr)
+            return False
+    # Install the persistent service now; its worker waits before loading models.
+    return True if defer_launch else _waitlist_ready(as_json)
+
+
+def _print_waitlist(status: dict, as_json: bool = False) -> None:
+    result = {"waitlist": status.get("region", "adelaide"), "area": status.get("area", "Adelaide"), "registered": status.get("registered", _waitlist_state().get("registered", False)),
+              "installations": status["installations"], "target": WAITLIST_TARGET, "open": status["open"]}
+    if as_json:
+        print(json.dumps(result))
+        return
+    print(paper(f"{result['area']} Waitlist", bold=True))
+    print(f"  {result['installations']} / {WAITLIST_TARGET} installations")
+    print(dim("  The network is open. Run `common join`." if result["open"]
+              else "  Installed and waiting. The network opens at 40."))
+    if not _waitlist_enrolled():
+        print(dim("  Run `common waitlist join` to count this installation."))
+
+
+def _waitlist_ready(as_json: bool = False) -> bool:
+    # Development builds never hold network access for the Adelaide launch.
+    return True
+
+
+def cmd_waitlist(rest: list[str], as_json: bool = False) -> None:
+    parser = argparse.ArgumentParser(prog="common waitlist")
+    parser.add_argument("action", nargs="?", choices=["join"], help="count this installed CLI once")
+    parser.add_argument("--watch", action="store_true", help="refresh every 15 seconds until launch")
+    parser.add_argument("--json", action="store_true")
+    options = parser.parse_args(rest)
+    try:
+        if options.action == "join":
+            status = _register_waitlist(os.environ.pop("COMMON_WAITLIST_TICKET", None))
+            _print_waitlist_welcome(status, as_json or options.json)
+        else:
+            status = _waitlist_status()
+            _print_waitlist(status, as_json or options.json)
+        while options.watch and not status["open"]:
+            time.sleep(15)
+            status = _waitlist_status()
+            _print_waitlist(status, as_json or options.json)
+    except KeyboardInterrupt:
+        return
+    except (WaitlistError, OSError) as error:
+        if as_json or options.json:
+            print(json.dumps({"waitlist": "adelaide", "error": str(error)}))
+        else:
+            print(str(error), file=sys.stderr)
+        raise SystemExit(2)
 
 
 # --- Self-update (same pattern as join.py/chat.py) ---------------------------
@@ -1574,6 +1767,10 @@ def _ask_layers(question: str, model: str | None, as_json: bool, quiet: bool, ve
             sys.exit(1)
 
     body = {"model": model or "auto", "messages": [{"role": "user", "content": question}], "stream": True,
+            # Opt in to artifacts: the server separates blocks from prose, so content deltas stay
+            # fence-free and completed artifacts arrive as {"artifact": ...} deltas. A node old
+            # enough not to know the flag simply ignores it, and the model is never instructed.
+            "artifacts": True,
             # Greedy by default: same answer every time, and it lets the node use speculative decoding (greedy only).
             # --temperature N (N > 0) samples instead.
             "temperature": 0 if temperature is None else temperature}
@@ -1627,15 +1824,35 @@ def _ask_layers(question: str, model: str | None, as_json: bool, quiet: bool, ve
                 print(red("✗ the answer stream failed."), file=sys.stderr)
                 print(comment(str((chunk["error"] or {}).get("message") or chunk["error"])), file=sys.stderr)
                 sys.exit(1)
-            delta = (chunk.get("choices") or [{}])[0].get("delta", {}).get("content")
-            if delta:
+            delta = (chunk.get("choices") or [{}])[0].get("delta", {})
+            piece = delta.get("content")
+            if piece:
                 if ttft_ms is None:
                     ttft_ms = int((time.monotonic() - start) * 1000)
                 if as_json:
-                    print(json.dumps({"delta": delta}), flush=True)
+                    print(json.dumps({"delta": piece}), flush=True)
                 else:
-                    print(paper(delta), end="", flush=True)
-                full.append(delta)
+                    print(paper(piece), end="", flush=True)
+                full.append(piece)
+            art = delta.get("artifact")
+            if isinstance(art, dict):
+                if as_json:
+                    print(json.dumps({"artifact": art}), flush=True)
+                else:
+                    title = str(art.get("title") or art.get("id") or "untitled")
+                    print(f"\n{GLYPH_DONE} {paper('artifact: “' + title + '”')} "
+                          + dim(f"({art.get('type')}) — renders in the chat page at {base}/"))
+                # Re-fenced into the recorded answer so the stash shows what the model built.
+                full.append(f"\n\n```common-artifact\n{json.dumps(art)}\n```\n")
+            art_err = delta.get("artifact_error")
+            if isinstance(art_err, dict):
+                why = "; ".join(str(e) for e in art_err.get("errors") or []) or "unknown error"
+                if as_json:
+                    print(json.dumps({"artifact_error": art_err}), flush=True)
+                elif not quiet:
+                    print(f"\n{GLYPH_FAILED} {red('an artifact the network built did not validate')}"
+                          + dim(f" ({why}); nothing was rendered."), file=sys.stderr)
+                full.append(f"\n(the network produced an artifact here that did not validate: {why})\n")
     if not stream_done:
         print(red("✗ the answer stream ended before it was complete."), file=sys.stderr)
         print(comment("a peer may have dropped out mid-answer; retry the question."), file=sys.stderr)
@@ -1689,6 +1906,8 @@ def _ask_layers(question: str, model: str | None, as_json: bool, quiet: bool, ve
 def cmd_ask(gateway: str, question: str, region: str | None, model: str | None,
             local: bool, as_json: bool, quiet: bool, verbose: bool,
             compose: str | None = None, temperature: float | None = None) -> None:
+    if not local and not _waitlist_ready(as_json):
+        raise SystemExit(2)
     if local:
         _ask_local(question, model, as_json, quiet)
     elif _use_gateway():
@@ -1702,6 +1921,8 @@ def _stage_bar(count: int, width: int = 10) -> str:
 
 
 def cmd_status(gateway: str, as_json: bool) -> None:
+    if not _waitlist_ready(as_json):
+        return
     if _use_gateway():
         _cmd_status_gateway(gateway, as_json)
         return
@@ -2753,6 +2974,9 @@ def _write_bytes_safely(path: Path, data: bytes) -> None:
 
 
 def cmd_join_or_serve(verb: str, gateway: str, args: argparse.Namespace, extra_model: str | None = None) -> None:
+    utility_flags = {"--check", "--controls", "--remove-permanent", "--help", "-h", "--list-catalogue"}
+    if not utility_flags.intersection(args.rest or []) and not _waitlist_join_ready(getattr(args, "json", False), defer_launch=True):
+        raise SystemExit(2)
     join_py = INSTALL_DIR / "join.py"
     checkout_join = Path(__file__).resolve().parent.parent / "join" / "join.py"
     if (Path(__file__).resolve().parent.parent / ".git").exists() and checkout_join.is_file():
@@ -3405,6 +3629,8 @@ def cmd_benchmark(model: str | None, *, local: bool = False) -> None:
 
 
 def interactive_session(gateway: str, args: argparse.Namespace) -> None:
+    if not args.local and not _waitlist_ready(args.json):
+        return
     print_banner_box("the commons. belonging to everyone and no one.")
     print()
     print(dim(f"  {RELEASE} · v{VERSION} Beta"))
@@ -3648,6 +3874,8 @@ def main() -> None:
         )
     elif args.verb == "demand":
         cmd_demand(gateway, args.json)
+    elif args.verb == "waitlist":
+        cmd_waitlist(args.rest or [], args.json)
     elif args.verb == "status":
         cmd_status(gateway, args.json)
     elif args.verb == "whoami":

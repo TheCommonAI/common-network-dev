@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Join the Common Network as a peer.
 
-The Common Network (v0.5.1 Beta).
+The Common Network (v0.5.2 Beta).
 
 Copyright (C) 2026 Common AI Inc. Licensed under AGPL-3.0; see LICENSE at
 https://github.com/TheCommonAI/common-network. This program comes with
@@ -30,6 +30,7 @@ The script checks GitHub for a newer version of itself on startup and every
 from __future__ import annotations
 
 import argparse
+import errno
 import atexit
 import importlib
 import inspect
@@ -122,7 +123,7 @@ TUNNEL_RATE_LIMITED_PATTERN = re.compile(r"\b1015\b|\b429\b|too many requests", 
 # join (or run) a different network entirely.
 DEFAULT_GATEWAY = "https://gateway-production-b820.up.railway.app"
 
-VERSION = "0.5.1"
+VERSION = "0.5.2"
 RELEASE = "The Common Network"
 REPO = "TheCommonAI/common-network"
 UPDATE_URL = f"https://raw.githubusercontent.com/{REPO}/main/join/join.py"
@@ -1742,19 +1743,52 @@ def _windows_task_xml(argv: list[str], log_path: Path, user: str) -> bytes:
     return ET.tostring(task, encoding="utf-16", xml_declaration=True)
 
 
+def _prepare_windows_task_file(data: bytes, fallback: Path):
+    """Prepare before stopping an existing task; TEMP may be on a full drive."""
+    for directory in (None, fallback):
+        temporary = None
+        try:
+            temporary = tempfile.TemporaryDirectory(prefix="common-task-", dir=directory)
+            path = Path(temporary.name) / "join.xml"
+            path.write_bytes(data)
+            return temporary, path
+        except OSError as error:
+            if temporary is not None:
+                temporary.cleanup()
+            full = error.errno in (errno.ENOSPC, getattr(errno, "EDQUOT", errno.ENOSPC)) or getattr(error, "winerror", None) in (39, 112)
+            if not full or directory is not None:
+                raise
+    raise RuntimeError("could not prepare Windows task file")
+
+
 def install_windows_service(argv: list[str], *, name: str = SCHTASKS_NAME) -> None:
+    try:
+        _install_windows_service(argv, name=name)
+    except OSError as error:
+        if error.errno in (errno.ENOSPC, getattr(errno, "EDQUOT", errno.ENOSPC)) or getattr(error, "winerror", None) in (39, 112):
+            die_with_fix(
+                "Common couldn't install its background service because the disk is full.",
+                "Free space on the drive holding your Windows temporary folder and user profile, "
+                "or point TEMP/TMP to a drive with space. Then run common join again. "
+                "This setup step writes only a small task file; it has not started a model download.")
+        raise
+
+
+def _install_windows_service(argv: list[str], *, name: str = SCHTASKS_NAME) -> None:
     if os.name == "nt" and not Path(_windows_pythonw(argv[0])).is_file():
         die("Could not find pythonw.exe beside Python. Install a Windows Python distribution that includes pythonw.exe.")
     log_path = Path.home() / ".common-network" / "join.log"
     log_path.parent.mkdir(parents=True, exist_ok=True)
     user = subprocess.run(["whoami"], capture_output=True, text=True, check=True).stdout.strip()
-    with tempfile.TemporaryDirectory(prefix="common-task-") as tmp:
-        task_path = Path(tmp) / "join.xml"
-        task_path.write_bytes(_windows_task_xml(argv, log_path, user))
-        # Replacing a task definition does not stop its old process.
+    temporary, task_path = _prepare_windows_task_file(_windows_task_xml(argv, log_path, user), log_path.parent)
+    try:
+        # Replacing a task definition does not stop its old process. The complete
+        # XML is already written before any existing task is touched.
         subprocess.run(["schtasks", "/end", "/tn", name], capture_output=True)
         result = subprocess.run(["schtasks", "/create", "/f", "/tn", name,
                                  "/xml", str(task_path)], capture_output=True, text=True)
+    finally:
+        temporary.cleanup()
     if result.returncode != 0:
         die(f"schtasks failed: {result.stderr.strip()}")
     subprocess.run(["schtasks", "/run", "/tn", name], check=True)
@@ -1831,6 +1865,10 @@ def install_controls() -> None:
         subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                          stderr=subprocess.DEVNULL, start_new_session=True)
 
+
+def wait_for_waitlist_launch(*, home=None, run=subprocess.run, sleep=time.sleep) -> None:
+    # Development builds never hold service startup for the Adelaide launch.
+    return
 
 def install_permanent(args: argparse.Namespace) -> None:
     argv = _service_argv(args)
@@ -2152,6 +2190,7 @@ def main() -> None:
         if args.permanent:
             install_permanent(args)
             return
+        wait_for_waitlist_launch()
         if args.cpu_threads:
             # Set these before launching the runtime: BLAS reads them when its libraries import.
             for name in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS", "VECLIB_MAXIMUM_THREADS"):
