@@ -18,17 +18,26 @@ from transformers.models.qwen3.modeling_qwen3 import (
     Qwen3RotaryEmbedding,
 )
 
+from commonnet.recurrent import RecurrentRollback
 from commonnet.weights import CheckpointReader, build_module
 
 
 def layer_classes(arch: str):
     """(decoder layer class, rotary class) for an architecture name."""
-    if arch == "qwen3_5":
+    if arch == "llama":
+        from transformers.models.llama.modeling_llama import LlamaDecoderLayer, LlamaRotaryEmbedding
+        return LlamaDecoderLayer, LlamaRotaryEmbedding
+    if arch.startswith("qwen3_5"):
         import transformers
         if not transformers.__version__.startswith("5.8."):
             raise RuntimeError(
-                f"Qwen3.6 support is tested with transformers 5.8.x, found {transformers.__version__}. "
+                f"Qwen3.5-family support is tested with transformers 5.8.x, found {transformers.__version__}. "
                 'Run: pip install "transformers==5.8.0"')
+        if arch == "qwen3_5_moe":
+            from transformers.models.qwen3_5_moe.modeling_qwen3_5_moe import (
+                Qwen3_5MoeDecoderLayer, Qwen3_5MoeTextRotaryEmbedding,
+            )
+            return Qwen3_5MoeDecoderLayer, Qwen3_5MoeTextRotaryEmbedding
         from transformers.models.qwen3_5.modeling_qwen3_5 import (
             Qwen3_5DecoderLayer,
             Qwen3_5TextRotaryEmbedding,
@@ -91,7 +100,7 @@ class _Session:
 
 
 @dataclass
-class BlockRange:
+class BlockRange(RecurrentRollback):
     """Serves decoder layers [start, end) of the checkpoint in checkpoint_dir.
 
     forward(session_id, hidden_states, start_pos) runs the hidden states through
@@ -171,6 +180,7 @@ class BlockRange:
             raise ValueError(f"expected (batch, seq, {self.config.hidden_size}), got {tuple(hidden_states.shape)}")
         hidden = hidden_states.to(device=self.device, dtype=self.dtype)
         q_len = hidden.shape[1]
+        self._save_recurrent(session_id, hidden, start_pos)
 
         if start_pos == 0:
             session = _Session(cache=KVCache(self.num_local))
@@ -186,7 +196,7 @@ class BlockRange:
 
         position_ids = torch.arange(start_pos, start_pos + q_len, device=self.device).unsqueeze(0)
         # qwen3_5 uses 3-axis (t, h, w) rope; for text all three axes are the same position.
-        rope_ids = position_ids[None].expand(3, -1, -1) if self.arch == "qwen3_5" else position_ids
+        rope_ids = position_ids[None].expand(3, -1, -1) if self.arch.startswith("qwen3_5") else position_ids
         position_embeddings = self.rotary_emb(hidden, rope_ids)
         mask = self._causal_mask(start_pos, q_len, hidden.dtype)
 
@@ -209,8 +219,9 @@ class BlockRange:
             raise KeyError(f"unknown session {session_id!r}")
         if length >= session.length:
             return
-        if self.arch == "qwen3_5":
-            raise NotImplementedError("this block has non-attention layers; its cache cannot be truncated")
+        if self.arch.startswith("qwen3_5"):
+            self._restore_recurrent(session_id, length)
+            return
         cache = session.cache
         for i in range(len(cache.keys)):
             if cache.keys[i] is not None:
@@ -233,7 +244,9 @@ class BlockRange:
 
     def close(self, session_id: str) -> None:
         """Drop a session's KV cache. Closing an unknown id is a no-op."""
+        self._forget_recurrent(session_id)
         self._sessions.pop(session_id, None)
 
     def open_sessions(self) -> int:
         return len(self._sessions)
+

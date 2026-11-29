@@ -5,11 +5,55 @@ Each peer holds a few layers; only the small activations travel between peers (a
 There is no central server: peers find each other by gossip, build their own routes, and replace a peer
 that drops out in the middle of a generation.
 
-`common join` joins this network by default. The original whole-model gateway node is still there as
-`common join --legacy` (and anything that only makes sense for it, such as `--lan`, or a `--model` that is not a
-network name, implies it). A background service keeps the mode it was installed with.
+`common join` joins this network. `--model NAME` for a layer-network name (`qwen3-8b`, `bonsai-8b`,
+`bonsai-27b`, `bonsai-2-9b`, `bonsai-2-27b`) is the same as `--network NAME`. The old whole-model
+gateway (`--legacy`, `--lan`, or a `--model` that is not one of those names) has been retired: those
+flags still parse, then say so and exit.
 
 ## Join (Apple silicon, NVIDIA, or any machine with enough RAM)
+
+### Node-count presets
+
+Run the same preset on each participating machine:
+
+```bash
+common join --1                  # Qwen3-8B, one-node milestone
+common join --2                  # Qwen3-8B, slices capped at half the model
+common join --3                  # Qwen3.5-35B-A3B, up to 16 layers per peer
+common join --4                  # same 35B network, add capacity and replicas
+common join --5                  # same 35B network
+common join --6                  # same 35B network
+common join --7                  # Qwen3.5-122B-A10B, up to 7 layers per peer
+common join --nodes 7            # long form of --7
+common join --7 --permanent      # preserve the preset after a reboot
+```
+
+The count is the planned deployment size, not a peer number. Every machine uses the same command;
+there is no manual assignment of node 1, node 2, or layers. The joiner checks the directory and gossip
+for online peers on that model, then chooses a missing slice that fits its memory. Once a complete
+route exists, extra peers prefer exact replicas of existing slices for failover. Presets 1/2 share
+the default 8B network; presets 3–6 share the 35B network. The 122B model has its own network. Models
+are not switched automatically when peers arrive or leave.
+
+All expected layers must be hosted before chat can work. The progress view waits for both a complete
+route and the local chat API; debug logs identify missing layers and show which model was selected.
+If two machines choose the same slice while joining concurrently, normal gossip and rebalancing can
+move a redundant peer into a gap. Peers with `--layers` explicitly set remain pinned.
+
+Capacity still depends on the hardware. Seven arbitrary machines do not guarantee enough memory
+for 122B. Placement uses conservative per-backend estimates, including endpoint tables and runtime
+headroom, and refuses a machine that cannot hold even one stage before downloading weights.
+Apple silicon uses the MLX 4-bit checkpoint. NVIDIA downloads only its assigned BF16 tensors and
+quantises projections and routed experts to NF4 on load, so its disk download/cache is larger than
+its GPU weight footprint. CPU peers use BF16 weights and need considerably more RAM. The manifest
+memory estimates are planning estimates, not measured full-model benchmarks.
+
+The Qwen3.5 presets serve text, with speculative decoding disabled because their recurrent attention
+cache cannot be rolled back. Tiny real MoE checkpoints are checked against Transformers, including
+seven local HTTP servers and the packed MLX format. Full-size 35B/122B deployment and CUDA throughput
+still require testing on the intended machines. `--check` is a general machine check; model-specific
+memory checks happen during join. Presets cannot be combined with `--network` or `--model`; use a
+model name directly for a custom deployment.
 
 ```bash
 common join                      # the built-in network (same as --network)
@@ -23,9 +67,23 @@ common join --network qwen3-8b           # default model
 common join --model bonsai-8b            # the same as --network bonsai-8b, named as a model
 common join --layers 27-36       # serve exactly this window (a stage boundary pair) instead of the one the network picks
 common join --check              # can this machine join? reads only: nothing is installed, downloaded or started
+common join --debug              # show the full setup logs from the start
 common join --permanent          # keep serving after reboots (records the mode)
-common join --legacy             # the original whole-model gateway node instead
 ```
+
+Joining shows the Common ASCII banner above one overall percentage for setup, model downloads, and
+connecting. The setup stages are weighted estimates; download progress uses the bytes received. Press **d** (no Enter needed) to reveal
+the recent setup details and live logs, then **d** again to return to the percentage. Warnings and errors
+stay visible. Full logs are saved under `~/.common-network/logs/`; when output is redirected, use
+`--debug` for details. Ctrl+C leaves the network.
+
+### Laptop sleep and wake
+
+Keep the `common join` terminal open. When the laptop sleeps, the join process is suspended by the OS;
+other peers stop receiving renewals and mark this node offline after its lease expires. On wake, the
+running process refreshes peer discovery and its DHT connection, checks the tunnel, and replaces it if
+it did not survive sleep. The model stays loaded, so it does not need to download its layers again.
+This reconnect happens automatically; it does not prevent the laptop from sleeping.
 
 ### Switching the model
 
@@ -38,7 +96,7 @@ The model a machine serves is the network it joins. Name a different one with `-
   stops. On Linux this is `systemctl --user restart`; on macOS launchd reloads the agent. Windows (Task Scheduler) has
   not been checked for an in-place switch: run `common leave` first, then the command with `--permanent`.
 - `--model` takes a layer-network name (`qwen3-8b`, `bonsai-8b`, `bonsai-27b`, `bonsai-2-9b`, `bonsai-2-27b`). Any other
-  value is a catalogue id for the retired whole-model gateway and goes to `--legacy`.
+  value was a catalogue id for the retired whole-model gateway and now exits with that explanation.
 
 The first run sets itself up: it makes a private Python environment, installs the model runtime, fetches
 the code, picks the layers the network needs most that fit your memory, downloads only those layers, opens a
@@ -91,23 +149,25 @@ A small local model guesses 8 tokens, the network verifies them in one pass and 
 shared across several tokens: about 1.7x on chat and 2.3 to 3.1x on code and quoted text at 50 ms hops, with identical greedy
 output. Greedy only (`temperature: 0`); it switches itself off against older peers. See [flash-drafter.md](flash-drafter.md).
 
-## Local front (opt in)
+## Local first layers for chat
 
-`common join --network --local-front on` (or `N`, a stage boundary, or `auto`; env `COMMONNET_LOCAL_FRONT`) makes a node that also
-runs the chat client hold the first layers of the model locally, in the client's process and not served over HTTP, next to its
-own assigned window. The client embeds and runs layers 0..F itself, then sends the layer-F hidden state straight to the peer
-that holds layer F onward. Replies are token IDs as before; drafts, speculative verify, rollback and replica failover work
-unchanged (a failed remote peer is replayed from the retained layer-F hidden states).
+`common join` now tries to keep the first model stage on the same device as the chat client. When enabled, the client
+embeds and runs layers 0..F locally, then sends the layer-F hidden state straight to the peer that holds layer F onward.
+That removes the first network hop from each request and keeps prompt tokens off the network. Speculative decoding helps
+later tokens; this local stage is the change intended to reduce time to the first token. Replies are token IDs as before; drafts,
+speculative verify, rollback and replica failover work unchanged (a failed remote peer is replayed from retained layer-F
+hidden states).
 
 - **Saves** the client-to-first-peer hop (about one round trip per token) and means no peer ever sees your prompt tokens: peers
   only receive layer-F hidden states (still activations, not encrypted, so this is less exposure, not privacy).
-- **Costs** memory: about 1 GB for 9 layers of Qwen3-8B 4-bit, about 0.5 GB for Bonsai 8B, about 1.5 GiB NF4. It helps only the
-  machine that asks; other clients still use the network as before. A node that already serves from layer 0 reuses that block
-  (loaded once) and the route starts at its window end.
-- `auto` benchmarks the first stage once at startup and turns the front on only if one decode token through it takes under
-  25 ms (median) and at least 1.5x its weight size is free; otherwise it stays off and says why.
+- **Costs** memory: about 1 GB for 9 layers of Qwen3-8B 4-bit, about 0.5 GB for Bonsai 8B, about 1.5 GiB NF4. If this node
+  does not already serve the first stage, it may download an extra copy. It helps only the machine that asks; other clients
+  still use the network as before. A node that serves from layer 0 reuses that block (loaded once).
+- The default `auto` benchmarks the first stage once at startup and enables it only if one decode token through it takes
+  under 25 ms (median) and at least 1.5x its weight size is free. Otherwise it leaves that stage on the network and says why.
 - Needs a peer whose window starts at F. If none does, the route silently uses the whole model on peers (the front is idle).
-- Default is off: without the flag nothing changes.
+- Use `common join --local-front off` or set `COMMONNET_LOCAL_FRONT=off` to opt out. Use `--local-front on` to request the
+  first stage without the speed test, or pass a stage boundary such as `--local-front 18` to run more layers locally.
 
 ## Status file (for apps that show what a peer is doing)
 
@@ -153,8 +213,14 @@ no second copy of any weights, and requests for this peer's own layers go to its
 through the tunnel. The port answers straight away; chat requests get `503 loading` (and `/health` says
 `"ready": false`) until the client part of the model — the embedding, final norm and head, **about 1 GB for
 Qwen3-8B on a 16 GB Mac, on top of the layers this peer serves** — has downloaded and loaded in the background.
-`status.json` shows `api: {"port", "ready"}`. If the port is taken or the model part fails to load, the peer keeps
-serving and the status `error` says so. On NVIDIA and CPU peers the client part runs from CPU in fp16; that path is untested.
+If the requested network has no complete live route, the API tries the largest Bonsai network with live route coverage
+and a stage window that fits this machine. It switches the API's client checkpoint, tokenizer and route together; the
+layer peer itself remains on the originally requested network. `/v1/models` and `/health` report the API's selected
+model/network, and `status.json` adds `model`, `network` and `fallback_from` to `api` when a fallback is active.
+`COMMONNET_LOCAL_CHECKPOINT` disables model switching because its checkpoint identity cannot be verified; unset it
+to allow fallback. If no candidate fits and has coverage, the API reports a clear load error rather than serving an
+incompatible route. `status.json` normally shows `api: {"port", "ready"}`. If the port is taken or the model part fails
+to load, the peer keeps serving and the status `error` says so. On NVIDIA and CPU peers the client part runs from CPU in fp16; that path is untested.
 `python -m commonnet.serve` still runs the API alone, without serving layers.
 
 ## See the layer assignment
@@ -166,7 +232,7 @@ python -m commonnet.coordinator --network URL --plan    # JSON: the chain, every
 The plan covers every layer exactly once (the chain), puts the other peers on windows as replicas, and changes as few
 peers' windows as it can when one joins or drops. If no chain of live peers covers the model it exits 1 and names the
 layers nobody reaches. Peers report their memory (`gib`), device (`backend`) and a measured rough `speed` in their signed
-record. See [NETWORK.md](../commonnet/NETWORK.md).
+record. See [network-contract.md](network-contract.md).
 
 ## Start a network (be a seed)
 
@@ -205,7 +271,7 @@ python -m commonnet.bench --live --bootstrap BOOT.HOST:7480                     
 - **Not built:** relaying for unreachable peers (they use the tunnel), IPv6, automatic switch from direct to tunnel if a
   working address stops working later (the node logs a warning), and any of this verified over the real Internet.
 
-How to test it on real machines: `docs/direct-test.md`. Design and security notes: `commonnet/net/DIRECT.md`.
+How to test it on real machines: [direct-test.md](direct-test.md). Design notes: [direct-mode.md](direct-mode.md).
 
 ## Link compression (hidden states between peers)
 
@@ -218,7 +284,7 @@ down from the one asked for (int4, then int8, then float), so older peers keep w
 Quality (Bonsai 8B at the layer-27 boundary, greedy 40-token outputs on 12 prompts): int8 matched the uncompressed text on
 11 and the top token 99.7% of the time; int4 matched on 7 and 96.6%. Neither changes per-token decode time (the payload is
 a few KB); the saving is on long-prompt prefill. int8 is the default for that reason; int4 is for people who want the
-smaller payload and accept the quality cost. See `docs/24-oct-p&m-testing.md` sections 12, 17, 19 and 20.
+smaller payload and accept the quality cost.
 
 ## What survives a dropout
 
@@ -247,7 +313,7 @@ drift slightly because their 4-bit weights differ.
 - The first peer of a stage needs enough memory for its window; the network tells you how much if you
   have too little.
 
-Design details: `commonnet/NETWORK.md`.
+Design details: [network-contract.md](network-contract.md).
 
 ## Gateway directory (rendezvous)
 
@@ -276,3 +342,30 @@ and local firewall rules for direct mode; otherwise the peer uses its tunnel fal
 | `COMMONNET_GATEWAY=off` | no directory; `=URL` another gateway |
 
 Gateway down or old: everything behaves as before.
+
+### Small CPU contributors and memory estimates
+
+The Nanbeige manifest now supports one-layer CPU boundaries while retaining the
+existing MLX/NF4/WebGPU placement boundaries and the same model/network identity.
+Existing GPU windows remain valid. Updated clients can route through the smaller
+CPU slices; older clients that know only the coarse layout must update before
+they can use those new slices.
+
+CPU planning uses 1.2 GiB per BF16 layer (the decoder weights derived from the
+published 7168/22016/56-head/8-KV-head configuration are about 1.10 GiB), plus the
+existing workspace reserve and 2.3 GiB per embedding/head endpoint. These are
+planning budgets, not measured peak resident memory. CPUs without fast BF16 use
+the existing float32 policy and halve the planning budget before choosing a slice.
+An 8.98 GiB offer therefore fits a four-layer BF16 prefix (estimated 7.8 GiB) or a
+one-layer float32 prefix (estimated 8.4 GiB), rather than requiring a nine-layer
+21 GiB stage. Actual workload/context still affects peak use.
+
+Serving layers and hosting a local chat client are separate allocations. If the
+client's extra embedding/head weights would exceed the CPU offer, the node keeps
+contributing and reports the local API limitation instead of loading those weights.
+`--no-api` explicitly runs a contribution-only node. This does not switch the
+contributor to a different model.
+
+After updating, restart a running node so the launcher fetches current network
+code and reloads the manifest: `common leave`, `common update`, `common join`.
+Pinned `COMMONNET_REF` or explicit old seed manifests retain their pinned layout.

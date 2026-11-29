@@ -63,14 +63,9 @@ def _default_fetch_manifest(url: str, timeout: float):
     return fetch_manifest(url, timeout)
 
 
-# How long a run waits for a replacement when a stage has no other node left (a dropped node is usually back
-# within a minute or two under commonnet/supervise.py). COMMONNET_FAILOVER_WAIT_S overrides it.
-FAILOVER_WAIT_SECONDS = float(os.environ.get("COMMONNET_FAILOVER_WAIT_S", "240"))
-
-
 class Network:
     def __init__(self, seeds=(), manifest=None, *, cache_dir=None, timeout: float = 5.0,
-                 refresh_interval: float = 2.0, wait_s: float = FAILOVER_WAIT_SECONDS, now=time.time, clock=time.monotonic,
+                 refresh_interval: float = 2.0, wait_s: float = 30.0, now=time.time, clock=time.monotonic,
                  exchange=None, table=None, fetch_manifest=None, dht=None, gateway=None, local_front=None):
         # `dht` (optional): an object with find_peers() -> [signed record], normally a started commonnet.dht.DhtNode.
         # With it, refresh() also asks the DHT, so no seed URL is needed. Without it nothing changes.
@@ -95,7 +90,6 @@ class Network:
         self._own_dht = None
         self._fetch_manifest = fetch_manifest or _default_fetch_manifest
         self._table = table
-        self._lan = None       # the LAN beacon, once start_lan() ran
         self._last_refresh: float | None = None
         self._hops: list = []
         self._windows: dict[str, tuple[int, int]] = {}
@@ -122,7 +116,6 @@ class Network:
         None/"dht", a DHT node is started and used next to gossip. Raises NetworkUnreachable if DHT mode has nothing
         to bootstrap from."""
         from commonnet.dht.bootstrap import load_bootstrap, parse_addr
-        lan = kw.pop("lan", None)   # None: off. True or an address string: listen for this network's nodes on the LAN
         dht_mode = spec in (None, "", "dht")
         # The gateway's directory is a peer source for a client with no URL, or whenever COMMONNET_GATEWAY names one.
         from commonnet.mesh import directory as mesh_directory
@@ -141,17 +134,7 @@ class Network:
                 net.start_dht(addrs)
             elif not net.gateway:
                 raise NetworkUnreachable("no bootstrap node: give --bootstrap HOST:PORT (or set COMMONNET_DHT_BOOTSTRAP)")
-        if lan is not None:
-            net.start_lan(lan if isinstance(lan, str) else None)
         return net
-
-    def start_lan(self, address: str | None = None):
-        """LAN mode: merge the records other nodes on this LAN multicast (commonnet/net/lan.py) into the table.
-        Nothing is sent. Returns the beacon, which is started once."""
-        from commonnet.net import lan as lan_mod
-        if self._lan is None:
-            self._lan = lan_mod.LanBeacon(self.table, lan_mod.lan_address(address)).start()
-        return self._lan
 
     def start_dht(self, addrs, bind=("0.0.0.0", 0)) -> None:
         """Join the DHT as a client (it publishes no record) and use it for discovery from now on."""

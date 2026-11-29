@@ -59,6 +59,10 @@ def section(title: str) -> None:
 
 # --- addresses and timeouts -------------------------------------------------
 
+section("version matches the CLI")
+check("join.py is 0.5.1", join.VERSION, "0.5.1")
+
+
 section("IPv4 addresses (Windows localhost resolves to IPv6, breaking tunnels)")
 check("LLAMA_URL uses 127.0.0.1, not localhost",
       "127.0.0.1" in join.LLAMA_URL and "localhost" not in join.LLAMA_URL, True)
@@ -281,7 +285,7 @@ class _Body:
 
 def _fake_fetch(bodies):
     def urlopen(url, timeout=None):
-        body = bodies[url.rsplit("/", 1)[-1]]
+        body = bodies[url.split("?")[0].rsplit("/", 1)[-1]]
         if isinstance(body, Exception):
             raise body
         return _Body(body)

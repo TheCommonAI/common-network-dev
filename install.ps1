@@ -1,5 +1,5 @@
 # Install the Common Network CLI tools (Windows).
-# The Common Network Alpha (v0.1.13).
+# The Common Network (v0.5.1 Beta).
 #
 #   irm https://commonai.com.au/install.ps1 | iex
 #
@@ -7,17 +7,9 @@
 # single source of truth. The long form works too:
 #   irm https://raw.githubusercontent.com/TheCommonAI/common-network/main/install.ps1 | iex )
 #
-# Installs `common-chat` (talk to the network — needs nothing but Python) and
-# `common-join` (contribute a node), installing cloudflared automatically if
-# needed.
-#
-# There used to be a condition on this: common-join was only installed if Ollama
-# was already on the machine, because join.py drove Ollama and there was nothing
-# it could do without it. That made contributing a machine into installing a
-# second product first. join.py now fetches its own model runtime (a ~12MB
-# llama.cpp build, see join/runtime.py) and its own weights, so the only thing
-# left that a contributor has to have is Python — and cloudflared, which this
-# script installs for them.
+# Installs `common` (ask / join / status / …), `common-chat`, and `common-join`,
+# plus cloudflared if it is missing (other peers reach this machine through a
+# Cloudflare quick tunnel). Python is downloaded automatically when needed.
 #
 # The wrappers run python with -u (unbuffered). Windows block-buffers Python's
 # stdout when it goes through a .cmd wrapper, which puts printed output out of
@@ -31,7 +23,7 @@ $InstallDir = "$env:USERPROFILE\.common-network"
 $BinDir = "$InstallDir\bin"
 $Raw = "https://raw.githubusercontent.com/$Repo/main"
 
-Write-Host "Installing the Common Network Alpha (v0.1.13)..."
+Write-Host "Installing the Common Network (v0.5.1 Beta)..."
 New-Item -ItemType Directory -Force -Path $BinDir | Out-Null
 
 # --- python ---
@@ -51,7 +43,7 @@ New-Item -ItemType Directory -Force -Path $BinDir | Out-Null
 # interpreter its version without a temporary file per candidate, and Windows
 # installs Python per-version rather than swapping one `python3` in place.
 $PythonExe = $null
-$candidates = @("$InstallDir\runtime\python\python.exe") +
+$candidates = @("$InstallDir\runtime\python\python.exe", "$InstallDir\runtime\python\Scripts\python.exe") +
               @(Get-Command python, python3 -ErrorAction SilentlyContinue |
                 Select-Object -ExpandProperty Source)
 foreach ($candidate in $candidates) {
@@ -63,9 +55,31 @@ foreach ($candidate in $candidates) {
     if ($LASTEXITCODE -eq 0) { $PythonExe = $candidate; break }
 }
 if (-not $PythonExe) {
-    Write-Host "Common needs Python 3.10 or newer, and none was found."
-    Write-Host "Install it from https://www.python.org/downloads/ (check 'Add python.exe to PATH'), then re-run this installer."
-    exit 1
+    Write-Host "Downloading Common's private Python 3.12..."
+    $Uv = "$InstallDir\tools\uv.exe"
+    $oldUvInstall = $env:UV_UNMANAGED_INSTALL
+    $oldPythonDir = $env:UV_PYTHON_INSTALL_DIR
+    $oldUvCache = $env:UV_CACHE_DIR
+    try {
+        $env:UV_UNMANAGED_INSTALL = "$InstallDir\tools"
+        $env:UV_PYTHON_INSTALL_DIR = "$InstallDir\python"
+        $env:UV_CACHE_DIR = "$InstallDir\cache\uv"
+        if (-not (Test-Path $Uv)) {
+            $installer = Join-Path ([System.IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString() + ".ps1")
+            try {
+                Invoke-WebRequest https://astral.sh/uv/install.ps1 -OutFile $installer
+                & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $installer
+                if ($LASTEXITCODE -ne 0) { throw "Could not install Common's Python downloader." }
+            } finally { Remove-Item $installer -ErrorAction SilentlyContinue }
+        }
+        & $Uv venv --python 3.12 --managed-python --seed "$InstallDir\runtime\python"
+        if ($LASTEXITCODE -ne 0) { throw "Automatic Python setup failed. Check your connection and rerun this installer." }
+        $PythonExe = "$InstallDir\runtime\python\Scripts\python.exe"
+    } finally {
+        $env:UV_UNMANAGED_INSTALL = $oldUvInstall
+        $env:UV_PYTHON_INSTALL_DIR = $oldPythonDir
+        $env:UV_CACHE_DIR = $oldUvCache
+    }
 }
 Write-Host "Using Python: $PythonExe"
 
@@ -133,19 +147,19 @@ if ($userPath -notlike "*$BinDir*") {
 }
 
 Write-Host ""
-Write-Host "Done! Open a new terminal, then try:"
+Write-Host "Common v0.5.1 Beta is installed. Open a new terminal, then run:"
 Write-Host ""
-Write-Host "    common peers         # see the machines on the network"
+Write-Host "    common join --check  # can this machine join? checks only"
 if ($joinInstalled) {
-    Write-Host "    common join          # contribute a machine -- then asking works"
+    Write-Host "    common join          # start your background node and tray"
+    Write-Host "    common ask `"...`"     # ask the network (needs join running)"
     Write-Host ""
-    Write-Host "(The first 'common join' downloads a ~15MB model runtime and then the"
-    Write-Host " model's weights -- 1.3GB for the smallest in the catalogue, around 4GB"
-    Write-Host " for a 7B. Once, then it starts from disk.)"
+    Write-Host "(The first join sets up a private Python environment and downloads"
+    Write-Host " only the layers this machine will serve.)"
 } else {
     Write-Host "    (common-join was skipped because cloudflared could not be installed."
     Write-Host "     Install it from https://developers.cloudflare.com/cloudflare-one/"
-    Write-Host "     connections/connect-networks/downloads/ and re-run this installer"
-    Write-Host "     to contribute a machine, which is also how asking works.)"
+    Write-Host "     connections/connect-networks/downloads/ and re-run this installer:"
+    Write-Host "     other peers reach this machine through a Cloudflare tunnel.)"
 }
 Write-Host ""

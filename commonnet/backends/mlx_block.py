@@ -27,6 +27,7 @@ from mlx_lm.models.base import create_attention_mask, create_causal_mask, create
 from mlx_lm.models.cache import ArraysCache, KVCache
 from mlx_lm.models.qwen3 import ModelArgs, TransformerBlock
 
+from commonnet.recurrent import RecurrentRollback
 from commonnet.wire import decode_fp16, encode_fp16
 
 INDEX_NAME = "model.safetensors.index.json"
@@ -66,7 +67,7 @@ class _Session:
 
 
 @dataclass
-class MlxBlockRange:
+class MlxBlockRange(RecurrentRollback):
     checkpoint_dir: str
     start: int
     end: int
@@ -107,12 +108,17 @@ class MlxBlockRange:
             lp = next((p for p in ("model.language_model.", "language_model.model.")
                        if any(k.startswith(p) for k in files)), "model.")
             make_block = lambda glob: DecoderLayer(args, glob)
+        elif model_type == "llama":
+            from mlx_lm.models.llama import ModelArgs as LlamaArgs, TransformerBlock as LlamaBlock
+            args = LlamaArgs.from_dict(cfg)
+            lp = "model."
+            make_block = lambda glob: LlamaBlock(args)
         else:
             args = ModelArgs.from_dict(cfg)
             lp = "model."
             make_block = lambda glob: TransformerBlock(args)
         # A checkpoint is pre-quantized if it stores .scales next to the layer weights.
-        prequantized = f"{lp}layers.{self.start}.mlp.up_proj.scales" in files
+        prequantized = any(n.startswith(f"{lp}layers.{self.start}.") and n.endswith(".scales") for n in files)
         qcfg = wrapper.get("quantization") or cfg.get("quantization") or {}
         if self.hadamard and not prequantized:
             raise ValueError("a Hadamard pack stores 2-bit weights; this checkpoint has none for these layers")
@@ -127,11 +133,22 @@ class MlxBlockRange:
         hf_layout = False
         if self.qwen35 and not prequantized:
             # HF layout has conv1d (C, 1, K) and (1 + w) norms; MLX conversions have conv1d (C, K, 1).
-            first_lin = self.layer_is_linear.index(True)
-            hf_layout = mx.load(files[f"{lp}layers.{first_lin}.linear_attn.conv1d.weight"])[
-                f"{lp}layers.{first_lin}.linear_attn.conv1d.weight"].shape[-1] != 1
+            first_lin = next(i for i in range(self.start, self.end) if self.layer_is_linear[i]) if any(
+                self.layer_is_linear[self.start:self.end]) else None
+            hf_layout = lp != "language_model.model."
+            if first_lin is not None:
+                hf_layout = mx.load(files[f"{lp}layers.{first_lin}.linear_attn.conv1d.weight"])[
+                    f"{lp}layers.{first_lin}.linear_attn.conv1d.weight"].shape[-1] != 1
 
         def tensor(name: str) -> mx.array:
+            if name not in files and ".mlp.switch_mlp." in name:
+                base, projection = name.split(".switch_mlp.")
+                source = base + (".experts.down_proj" if projection == "down_proj.weight" else ".experts.gate_up_proj")
+                weights = tensor(source)
+                if projection == "down_proj.weight":
+                    return weights
+                mid = weights.shape[-2] // 2
+                return weights[..., :mid, :] if projection == "gate_proj.weight" else weights[..., mid:, :]
             path = files[name]
             if path not in cache_files:
                 cache_files[path] = mx.load(path)
@@ -179,6 +196,7 @@ class MlxBlockRange:
             data, shape = encode_fp16(hidden_states)
             x = mx.array(np.frombuffer(data, dtype=np.float16).reshape(shape)).astype(self.dtype)
         q_len = hidden_states.shape[1]
+        self._save_recurrent(session_id, hidden_states, start_pos)
 
         if start_pos == 0:
             if self.qwen35:
@@ -232,13 +250,15 @@ class MlxBlockRange:
         if length >= sess.length:
             return
         if not all(c.is_trimmable() for c in sess.caches):
-            raise NotImplementedError("this block has non-attention layers; its cache cannot be truncated")
+            self._restore_recurrent(session_id, length)
+            return
         drop = sess.length - length
         for c in sess.caches:
             c.trim(drop)
         sess.length = length
 
     def close(self, session_id: str) -> None:
+        self._forget_recurrent(session_id)
         self._sessions.pop(session_id, None)
 
     def open_sessions(self) -> int:
@@ -312,3 +332,4 @@ class OnWorkerThread:
 
     def shutdown(self):
         self._pool.shutdown(wait=True)
+

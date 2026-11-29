@@ -261,18 +261,14 @@ def run_speculative(net, client, ids, new_tokens, *, drafter, draft_k, run=None,
 # --- the whole run ---------------------------------------------------------------------------------
 
 def run_live(spec: str | None, *, make_client, bootstrap=(), cases=DEFAULT_CASES, repeats: int = 2, draft: bool = False, draft_k: int = 8,
-             log=print, settle_s: float = 1.0, lan: bool = False) -> dict:
+             log=print, settle_s: float = 1.0) -> dict:
     """Learn the network from `spec`, show the route, measure every case. Returns the JSON-able report.
 
     make_client(net) -> (client, make_ids, run, stop_ids, drafter): the client, a function n -> prompt ids,
     a function that runs a callable on the client's thread, stop ids, and the drafter (or None).
     """
     from commonnet.netclient import Network
-    net = Network.open(spec, bootstrap, lan=True if lan else None)   # a URL or manifest: gossip as before; none/"dht" or bootstrap: the DHT too
-    if lan:   # LAN mode: the peers arrive by multicast, so wait for them (up to a minute) before the route is planned
-        deadline = time.time() + 60
-        while len(net.table.live()) < 2 and time.time() < deadline:
-            time.sleep(1)
+    net = Network.open(spec, bootstrap)   # a URL or manifest: gossip as before; none/"dht" or bootstrap: the DHT too
     manifest = net.manifest
     net.refresh(force=True)
     time.sleep(settle_s)

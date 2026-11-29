@@ -147,8 +147,7 @@ class Settings(unittest.TestCase):
             localfront.parse_setting("nine")
 
     def test_flag_beats_env_and_default_is_off(self):
-        self.assertEqual(localfront.setting_from(None, {}), "auto")
-        self.assertIsNone(localfront.setting_from(None, {localfront.ENV: "0"}))
+        self.assertIsNone(localfront.setting_from(None, {}))
         self.assertEqual(localfront.setting_from(None, {localfront.ENV: "9"}), 9)
         self.assertEqual(localfront.setting_from("auto", {localfront.ENV: "9"}), "auto")
 

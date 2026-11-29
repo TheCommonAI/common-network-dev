@@ -1,71 +1,50 @@
 #!/usr/bin/env python3
 """COMMON. — the commons, belonging to everyone and no one.
 
-The Common Network Alpha (v0.2.0-dev).
+The Common Network (v0.5.1 Beta).
 
 Copyright (C) 2026 Common AI Inc. Licensed under AGPL-3.0; see LICENSE at
 https://github.com/TheCommonAI/common-network. This program comes with
 ABSOLUTELY NO WARRANTY.
 
 Usage:
-    common                         open the interactive session
-    common ask "<prompt>"          route one question through the network
-    common join                    put this machine on the commons as a node
+    common                         interactive session (type a question, or a /command)
+    common join                    serve a slice of Nanbeige4.3-33B (default)
+    common join --foreground       optional terminal session; Ctrl+C stops it
+    common join --check            can this machine join? checks only, installs nothing
     common join --model bonsai-8b  serve a different layer-network model
-    common serve <model>           contribute a specific model
-    common leave                   take this machine off the commons
-    common status                  this node: health, position, requests served
-    common demand                  live domain coverage gaps
-    common recommend               what specialist the network needs next
-    common recommend --machines 20 plan a whole computer lab at once
-    common peers                   connected nodes and their coverage
-    common peers --all             include machines that have left
-    common contrib                 your contribution ledger
-    common whoami                  your node identity
+    common join --7                join the seven-node Qwen3.5-122B-A10B preset (--1 through --7)
+    common ask "<prompt>"          ask the network (needs `common join` running here)
+    common                         then type /benchmark to send ten measured prompts in sequence
+    common peers                   who else is on the network right now
+    common status                  this node: health, layers, requests served
+    common leave                   take this machine off the network
     common privacy                 what the network keeps, and what it doesn't
-    common config                  settings (all local, all editable)
-    common report [note]           report a bad answer from the network
-    common reports                 reports saved on this machine, and send them
-    common test                    benchmark every node + routing, log to jsonl
-    common update                  check for and install CLI updates (--force-update: even from a git checkout)
-    common help [verb]             help, per verb
+    common report [note]           an answer was bad: send the evidence (only after you approve it)
+    common update                  check for and install CLI updates
+    common help                    this text
 
-A question is answered by the best available donated machine — `common ask`
-shows you which machine answered, and why it was chosen. Composition (several
-specialists answering at once, combined into one reply) is built but **off by
-default in Alpha**: the network is a donation platform first and does not claim
-to compose a better answer until testing/compose-test has proven it against
-live models. `--compose` opts a single request in; `-v` explains the routing
-either way.
+`common join` runs in the background by default; use `--foreground` for a terminal session. `common ask` talks to that node's
+local API at http://127.0.0.1:11440/v1, so a machine needs join running before
+it can ask. Greedy asks (`temperature` 0, the default) use Common Flash
+speculative decoding on supported models. The optional Qwen3.5 network uses a
+matching-family drafter when every peer supports recurrent-state rollback.
 
-`common test` sweeps every healthy node with a fixed probe set, measures
-time-to-first-token / total latency / approximate tok-s per node, checks
-whether routing lands each domain on a node tagged for it, and writes every
-measurement to ~/.common-network/tests/<run>.jsonl. Run it on each machine
-and merge the files -- each records its own client-side view of the network.
-Flags: --full (3 repeats), --repeats N, --nodes-only, --routing-only, --out.
+This CLI checks GitHub for newer launcher files on every run and updates
+them together (pass --no-update to skip). It never overwrites a copy that lives in
+a git checkout -- a clone updates with `git pull`. Pass --force-update (or
+COMMON_FORCE_UPDATE=1) to override. An installed copy keeps a .bak of the
+version it replaced.
 
-This CLI checks GitHub for a newer version of itself on
-every run and updates in place (pass --no-update to skip). It never overwrites
-a copy that lives in a git checkout -- a clone updates with `git pull`, and
-clobbering someone's working tree is not this function's job. Pass
---force-update (or COMMON_FORCE_UPDATE=1) to override, which discards local
-changes. An installed copy keeps a .bak of the version it replaced.
-
-When an answer is wrong, `common report` says so. It attaches the question and
-the answer you just had, plus the routing the gateway recorded (which node
-answered, the topology, the timings) and the decision id, so an operator can
-open the report against the exact request. `--reason` picks from a closed list
-(made-up, wrong, off-topic, truncated, refused, format, slow, other); a note is
-optional but one of the two is required. Nothing is sent until you have seen a
-full preview naming the gateway -- that preview, and the confirmation, are the
-whole of the privacy story: you are sending your own words to the gateway, whose
-operator becomes a second reader of a question the answering machine could
-already read. Reports are saved locally first and sent second, so a gateway that
-is unreachable loses nothing; `common reports --retry` finishes the job, and
-`common reports` lists what is on this machine.
+Retired commands from the old whole-model gateway (`demand`, `recommend`,
+`contrib`, `serve`, `test`, `--legacy`, `--compose`) still parse so old scripts
+get a clear message rather than a crash. They are not how the network works.
 """
 import argparse
+import hashlib
+import http.client
+import importlib.util
+import io
 import json
 import os
 import platform
@@ -78,10 +57,14 @@ import socket
 import statistics
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
+import traceback
 import urllib.error
+import urllib.parse
 import urllib.request
+import webbrowser
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
@@ -109,8 +92,8 @@ except ImportError:  # pragma: no cover - Windows
 # This CLI only reads it.
 IDENTITY_PATH = Path.home() / ".common-network" / "identity.json"
 
-VERSION = "0.4.0"
-RELEASE = "The Common Network Alpha"
+VERSION = "0.5.1"
+RELEASE = "The Common Network"
 DEFAULT_GATEWAY = "https://gateway-production-b820.up.railway.app"
 REPO = "TheCommonAI/common-network"
 UPDATE_URL = f"https://raw.githubusercontent.com/{REPO}/main/common/common.py"
@@ -393,137 +376,149 @@ def _in_git_work_tree(path: str) -> bool:
     return proc.returncode == 0 and proc.stdout.strip() == "true"
 
 
+# One archive supplies a consistent launcher, even when only join.py or layers.py changed.
+UPDATE_BUNDLE_URL = f"https://codeload.github.com/{REPO}/tar.gz/refs/heads/main"
+LAUNCHER_FILES = {
+    "common.py": "common/common.py",
+    "join.py": "join/join.py",
+    "worker.py": "join/worker.py",
+    "runtime.py": "join/runtime.py",
+    "layers.py": "join/layers.py",
+    "chat.py": "chat/chat.py",
+}
+_LAUNCHER_CURRENT = False
+
+
+def _fetch_update_bundle() -> dict[str, bytes]:
+    # Branch URLs can remain cached after a merge. A unique query bypasses that cache.
+    separator = "&" if "?" in UPDATE_BUNDLE_URL else "?"
+    request = urllib.request.Request(
+        f"{UPDATE_BUNDLE_URL}{separator}common_update={time.time_ns()}",
+        headers={"Cache-Control": "no-cache", "User-Agent": "common-update"})
+    try:
+        with urllib.request.urlopen(request, timeout=10) as response:
+            archive = response.read()
+    except http.client.HTTPException as error:
+        raise ValueError(f"interrupted launcher download: {error}") from error
+    wanted = {source: name for name, source in LAUNCHER_FILES.items()}
+    bundle = {}
+    try:
+        with tarfile.open(fileobj=io.BytesIO(archive), mode="r:gz") as tar:
+            for member in tar.getmembers():
+                # Only read the six named regular files; never extract archive paths.
+                source = member.name.partition("/")[2]
+                if source not in wanted or not member.isfile():
+                    continue
+                data = tar.extractfile(member).read()
+                if not data.strip():
+                    raise ValueError(f"empty update file: {source}")
+                compile(data, source, "exec")
+                bundle[wanted[source]] = data
+    except (tarfile.TarError, SyntaxError) as error:
+        raise ValueError(f"invalid launcher update: {error}") from error
+    missing = set(LAUNCHER_FILES) - bundle.keys()
+    if missing:
+        raise ValueError("incomplete launcher update: missing " + ", ".join(sorted(missing)))
+    return bundle
+
+
+def _install_update_bundle(bundle: dict[str, bytes]) -> list[str]:
+    """Stage every changed file first, then replace; restore originals on a failed swap."""
+    current = Path(__file__).resolve()
+    checkout = current.parent.parent
+    if (checkout / ".git").exists() and current.parent.name == "common":
+        targets = {name: checkout / LAUNCHER_FILES[name] for name in bundle}
+    else:
+        targets = {name: current if name == "common.py" else current.parent / name for name in bundle}
+    changes = [name for name, path in targets.items() if not path.exists() or path.read_bytes() != bundle[name]]
+    if not changes:
+        return []
+    with tempfile.TemporaryDirectory(prefix=".launcher-update-", dir=current.parent) as tmp:
+        stage = Path(tmp)
+        for name in changes:
+            new = stage / name
+            new.write_bytes(bundle[name])
+            if targets[name].exists():
+                os.chmod(new, targets[name].stat().st_mode & 0o777)
+        replaced = []
+        try:
+            for name in changes:
+                path = targets[name]
+                original = stage / (name + ".old")
+                if path.exists():
+                    os.replace(path, original)
+                replaced.append(name)
+                os.replace(stage / name, path)
+        except OSError:
+            for name in reversed(replaced):
+                path = targets[name]
+                original = stage / (name + ".old")
+                if original.exists():
+                    os.replace(original, path)
+                elif path.exists():
+                    path.unlink()
+            raise
+        for name in changes:
+            original = stage / (name + ".old")
+            if original.exists():
+                try:
+                    os.replace(original, str(targets[name]) + ".bak")
+                except OSError:
+                    pass
+            try:
+                Path(importlib.util.cache_from_source(str(targets[name]))).unlink(missing_ok=True)
+            except (OSError, NotImplementedError):
+                pass
+    return changes
+
+
+def _bundle_label(bundle: dict[str, bytes]) -> str:
+    version = re.search(rb'^VERSION = "([^"\n]+)"', bundle["common.py"], re.MULTILINE)
+    version = version[1].decode() if version else VERSION
+    digest = hashlib.sha256()
+    for name, data in sorted(bundle.items()):
+        digest.update(name.encode() + b"\0" + data)
+    return f"v{version}, build {digest.hexdigest()[:12]}"
+
+
 def self_update(force: bool = False) -> None:
-    try:
-        with urllib.request.urlopen(UPDATE_URL, timeout=5) as resp:
-            remote = resp.read()
-    except urllib.error.HTTPError as e:
-        # Being offline is normal and stays silent. A 401/403/404 is not
-        # transient: the update channel itself is broken -- the repo is
-        # private, was renamed, or the path moved -- and every machine running
-        # this CLI is frozen at whatever version it installed.
-        #
-        # This used to be swallowed. HTTPError is a subclass of URLError, so
-        # the single `except (URLError, socket.timeout): return` below caught
-        # 404s too and returned silently, which made a permanently broken
-        # update channel indistinguishable from a working one. That is exactly
-        # how it went unnoticed on every installed copy at once.
-        if e.code in (401, 403, 404):
-            print(dim(f"note: updates unreachable ({e.code}) — running the installed version."),
-                  file=sys.stderr)
-            print(comment(f"source: {UPDATE_URL}"), file=sys.stderr)
-        return
-    except (urllib.error.URLError, socket.timeout):
-        return  # offline — carry on quietly with the version already here
-    if not remote.strip():
-        return
+    global _LAUNCHER_CURRENT
     local_path = os.path.abspath(__file__)
-    try:
-        with open(local_path, "rb") as f:
-            local = f.read()
-    except OSError:
-        return
-    if remote == local:
-        return
-
-    # Never overwrite a checkout. This is the case that lost eight edits in one
-    # run: a local copy that differed from upstream was replaced silently, with
-    # no warning and no backup, the first time the CLI was run from the source
-    # tree. A checkout is managed by git -- `git pull` is how it updates -- and
-    # this function's job is to keep *deployed* copies current.
     if _in_git_work_tree(local_path) and not force:
-        print(dim("note: this is a git checkout, not an installed copy — not "
-                  "self-updating."), file=sys.stderr)
-        print(comment("your working tree differs from the published version. "
-                      "update it with `git pull`."), file=sys.stderr)
-        print(comment("to update anyway (discarding local changes): "
-                      "COMMON_FORCE_UPDATE=1"), file=sys.stderr)
         return
-
-    print(dim("updating common to the latest version..."))
-    # Keep the outgoing copy. The guard above covers the checkout case, but an
-    # *installed* copy can still be hand-edited by the person who installed it,
-    # and a deployment that silently eats a local fix is the same bug in a
-    # different directory.
-    backup_path = local_path + ".bak"
     try:
-        with open(backup_path, "wb") as f:
-            f.write(local)
-    except OSError:
-        pass  # a failed backup must not block the update
-    try:
-        _write_bytes_safely(Path(local_path), remote)
-    except OSError as e:
-        print(dim(f"warning: couldn't self-update ({e}); the disk may be full. Continuing with the installed copy."))
+        bundle = _fetch_update_bundle()
+        changed = _install_update_bundle(bundle)
+    except (OSError, ValueError) as error:
+        print(dim(f"note: couldn't check or install launcher updates ({error}); using the installed copy."), file=sys.stderr)
         return
-    _exec([sys.executable, local_path] + sys.argv[1:])
+    _LAUNCHER_CURRENT = True
+    if "common.py" in changed:
+        _exec([sys.executable, local_path] + sys.argv[1:])
 
 
 def cmd_update(force: bool = False) -> None:
-    """Explicit update command: check for and apply CLI updates with user feedback."""
+    """Refresh all launcher files, including same-version join and UI changes."""
+    global _LAUNCHER_CURRENT
     local_path = os.path.abspath(__file__)
-
     if _in_git_work_tree(local_path) and not force:
         print(dim("This is a git checkout, not an installed copy."))
         print(dim("Update with `git pull`, or pass --force-update to override."))
         return
-
-    print(dim("Checking for updates..."))
+    print(dim("Checking for launcher updates..."))
     try:
-        with urllib.request.urlopen(UPDATE_URL, timeout=10) as resp:
-            remote = resp.read()
-    except urllib.error.HTTPError as e:
-        if e.code in (401, 403, 404):
-            print(red(f"✗ Update channel unreachable ({e.code})"))
-            print(comment(f"source: {UPDATE_URL}"))
-        else:
-            print(red(f"✗ HTTP error: {e.code}"))
+        bundle = _fetch_update_bundle()
+        changed = _install_update_bundle(bundle)
+    except (OSError, ValueError) as error:
+        print(red(f"✗ Could not update the launcher: {error}"), file=sys.stderr)
         sys.exit(1)
-    except (urllib.error.URLError, socket.timeout):
-        print(red("✗ Could not reach update server (offline?)"))
-        sys.exit(1)
-
-    if not remote.strip():
-        print(red("✗ Empty response from update server"))
-        sys.exit(1)
-
-    try:
-        with open(local_path, "rb") as f:
-            local = f.read()
-    except OSError as e:
-        print(red(f"✗ Could not read local file: {e}"))
-        sys.exit(1)
-
-    if remote == local:
-        print(blue("✓") + f" Already up to date (v{VERSION})")
-        return
-
-    remote_version = None
-    for line in remote.decode("utf-8", errors="replace").splitlines():
-        if line.startswith("VERSION = "):
-            try:
-                remote_version = line.split('"')[1]
-            except (IndexError, ValueError):
-                pass
-            break
-
-    print(dim(f"Updating from v{VERSION} to v{remote_version or 'latest'}..."))
-    backup_path = local_path + ".bak"
-    try:
-        with open(backup_path, "wb") as f:
-            f.write(local)
-        print(dim(f"Backup saved to {backup_path}"))
-    except OSError:
-        pass
-
-    try:
-        with open(local_path, "wb") as f:
-            f.write(remote)
-    except OSError as e:
-        print(red(f"✗ Could not write update: {e}"))
-        sys.exit(1)
-
-    print(blue("✓") + f" Updated to v{remote_version or 'latest'}")
+    _LAUNCHER_CURRENT = True
+    label = _bundle_label(bundle)
+    if changed:
+        print(blue("✓") + f" Updated launcher ({label}): " + ", ".join(changed))
+        print(dim("Run `common join` again to use the update. Running nodes keep their current code."))
+    else:
+        print(blue("✓") + f" Launcher already up to date ({label})")
 
 
 # --- Identity ------------------------------------------------------------
@@ -2677,7 +2672,7 @@ def cmd_whoami(as_json: bool) -> None:
     print(dim(f"node id   {identity['node_id']}"))
     print()
     print(comment("this is a name-based identity, not a cryptographic keypair yet."))
-    print(comment("no account, nothing to log into -- see TODO(v0.4) in the design doc."))
+    print(comment("no account, nothing to log into. Identity is this machine's local node file."))
 
 
 def _cmd_contrib_gateway(gateway: str, as_json: bool) -> None:
@@ -2779,35 +2774,21 @@ def cmd_join_or_serve(verb: str, gateway: str, args: argparse.Namespace, extra_m
                 sys.exit(1)
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes((bundle / name).read_bytes())
-    else:
-        # Always fetch the current version before delegating -- a stale local
-        # copy's own self-update runs *after* argparse, so a new flag this CLI
-        # relies on (e.g. --auto) would crash before join.py ever got the chance
-        # to update itself. Found exactly this bug in testing.
+    elif not _LAUNCHER_CURRENT:
         try:
-            with urllib.request.urlopen(JOIN_SCRIPT_URL, timeout=10) as resp:
-                remote = resp.read()
-            join_py.parent.mkdir(parents=True, exist_ok=True)
-            _write_bytes_safely(join_py, remote)
-        except (urllib.error.URLError, socket.timeout) as e:
+            _install_update_bundle(_fetch_update_bundle())
+        except (OSError, ValueError) as error:
             if not join_py.exists():
-                print(red(f"✗ couldn't fetch the join script: {e}"), file=sys.stderr)
+                print(red(f"✗ couldn't install the join launcher: {error}"), file=sys.stderr)
                 sys.exit(1)
-            # Offline but we already have a copy -- use it as-is.
-        except OSError as e:
-            # disk full or read-only: keep the installed copy rather than a traceback
-            print(dim(f"warning: couldn't update the join script ({e}); the disk may be full. "
-                      f"Using the installed copy. Free some space on this drive to get updates."), file=sys.stderr)
-            if not join_py.exists():
-                print(red("✗ and there is no installed copy to use. Free some disk space and run the command again."), file=sys.stderr)
-                sys.exit(1)
+            print(dim(f"warning: couldn't refresh the join launcher ({error}); using the installed copy."), file=sys.stderr)
 
     if verb == "serve":
         print(dim(f"putting {extra_model} out to graze on the commons.\n"))
 
     argv = [sys.executable, str(join_py)]
     argv += ["--gateway", gateway]
-    if args.no_update or join_py == checkout_join:
+    if args.no_update or _LAUNCHER_CURRENT or join_py == checkout_join:
         argv += ["--no-update"]
     if extra_model:
         argv += ["--model", extra_model, "--auto"]
@@ -2817,9 +2798,15 @@ def cmd_join_or_serve(verb: str, gateway: str, args: argparse.Namespace, extra_m
         argv += ["--model", args.model]
     if args.region:
         argv += ["--region", args.region]
-    # Forward any remaining args (e.g. --permanent, --lan) to join.py
-    if args.rest:
-        argv += args.rest
+    # Only the user-facing CLI chooses the background default. Older installed services and
+    # desktop launchers invoke join.py directly, so an update must not make them reinstall themselves.
+    rest = args.rest or []
+    action_flags = {"--foreground", "--permanent", "--check", "--controls", "--remove-permanent", "--help", "-h",
+                    "--legacy", "--lan", "--list-catalogue"}
+    if verb == "join" and not action_flags.intersection(rest):
+        argv += ["--permanent"]
+    # Forward remaining flags intact, including presets and resource choices.
+    argv += rest
 
     _exec(argv)
 
@@ -3312,15 +3299,115 @@ def _repl_args(line: str) -> list[str]:
 
 def build_repl_help() -> str:
     return dim(
-        "/ask (implicit: just type)  /join  /serve  /leave  /status  /update\n"
-        "/demand  /recommend  /peers  /contrib  /whoami  /privacy  /config  /test  /model  /local  /report  /reports  /help  /exit"
+        "/ask (implicit: just type)  /benchmark  /status  /peers  /privacy  /whoami  /report  /reports\n"
+        "/update  /help  /exit     (join and leave belong in their own terminal: `common join`)"
     )
+
+
+_BENCHMARK_PROMPTS = (
+    "What is photosynthesis? Answer in one concise sentence.",
+    "Why do metal objects feel colder than wooden objects in the same room? Answer in one concise sentence.",
+    "Explain how a bicycle stays upright while moving, including the role of steering and balance. Answer in two sentences.",
+    "A small town wants to reduce summer water use without restricting essential household needs. Suggest practical changes for gardens, public spaces, and leaky infrastructure, and explain which should come first. Answer in two sentences.",
+    "A community library has a limited budget and wants to make its collection more useful to teenagers. Describe how it could learn what local teens need, choose materials and activities, involve teens in decisions, and tell whether the changes are helping. Answer in two sentences.",
+    "A coastal city is planning for heavier rainfall over the next twenty years. Compare the benefits and drawbacks of restoring wetlands, enlarging drains, adding permeable pavement, and limiting construction in flood-prone areas. Recommend a balanced order for taking action. Answer in three sentences.",
+    "A school is considering replacing some printed textbooks with shared tablets. Discuss accessibility, repair and replacement costs, student privacy, internet access, teacher workload, and the environmental effects of both options. Give a practical recommendation for a first-year trial and say what evidence should guide the decision to continue. Answer in three sentences.",
+    "A neighborhood has several vacant lots, hot summer afternoons, and residents with different mobility needs. Propose a small public garden plan that accounts for shade, paths, seating, water use, maintenance, and ways for residents to choose what is planted. Explain how to start with a low-cost pilot and evaluate it. Answer in three sentences.",
+    "How can a team make a useful meeting agenda? Answer in one concise sentence.",
+    "A family is choosing between repairing an older appliance and buying a more efficient replacement. Explain what information about repair cost, expected lifespan, energy use, reliability, and disposal would help them make a fair comparison. Give a simple decision rule. Answer in two sentences.",
+)
+
+
+def cmd_benchmark(model: str | None, *, local: bool = False) -> None:
+    """Run ten sequential greedy prompts through this node's measured layer API."""
+    if _use_gateway() or local:
+        print(red("✗ /benchmark measures the joined layer network, not legacy gateway or local-only mode."))
+        return
+    status, health = _read_layer_status()
+    base = _layer_api_base(status)
+    if health != "up":
+        _say_no_local_peer(health, status)
+        return
+    try:
+        api_health = _get_json(base + "/health", timeout=5)
+    except (OSError, ValueError, AttributeError) as e:
+        print(red("✗ can't reach this node's chat API."))
+        print(comment(str(e)))
+        return
+    if not api_health.get("ready", True):
+        print(red("✗ the local model is still loading; try /benchmark again when `common status` says up."))
+        return
+
+    print(f"{GLYPH_WORK} running 10 sequential greedy requests (max 96 output tokens each)")
+    print(dim("Each request is recorded by the network API; the first may include cold-start delay."))
+    print()
+    completed = failed = 0
+    drafted = accepted = 0
+    for index, prompt in enumerate(_BENCHMARK_PROMPTS, 1):
+        body = {"model": model or "auto", "messages": [{"role": "user", "content": prompt}],
+                "max_tokens": 96, "temperature": 0, "stream": True}
+        request = urllib.request.Request(base + "/v1/chat/completions", data=json.dumps(body).encode(),
+                                         headers={"Content-Type": "application/json"}, method="POST")
+        started = time.monotonic()
+        ttft_ms = None
+        done = False
+        failure = None
+        try:
+            with urllib.request.urlopen(request, timeout=REQUEST_TIMEOUT_SECONDS) as response:
+                for raw in response:
+                    line = raw.decode("utf-8", errors="ignore").strip()
+                    if not line.startswith("data:"):
+                        continue
+                    payload = line[len("data:"):].strip()
+                    if payload == "[DONE]":
+                        done = True
+                        break
+                    try:
+                        chunk = json.loads(payload)
+                    except json.JSONDecodeError:
+                        continue
+                    if chunk.get("error"):
+                        failure = str((chunk["error"] or {}).get("message") or chunk["error"])
+                        break
+                    delta = (chunk.get("choices") or [{}])[0].get("delta", {}).get("content")
+                    if delta and ttft_ms is None:
+                        ttft_ms = int((time.monotonic() - started) * 1000)
+            if not done and failure is None:
+                failure = "stream ended before completion"
+        except urllib.error.HTTPError as e:
+            failure = f"HTTP {e.code}: {e.read().decode(errors='ignore')[:180]}"
+        except (urllib.error.URLError, socket.timeout, OSError) as e:
+            failure = f"request failed: {e}"
+
+        word_count = len(prompt.split())
+        if failure:
+            failed += 1
+            print(red(f"  {index:>2}/10  failed ({word_count} prompt words): {failure}"))
+            continue
+
+        completed += 1
+        try:
+            last = (_get_json(base + "/health", timeout=3).get("speculation") or {}).get("last_request") or {}
+        except (OSError, ValueError, AttributeError):
+            last = {}
+        proposed, kept = last.get("proposed") or 0, last.get("accepted") or 0
+        drafted += proposed
+        accepted += kept
+        spec = f"drafts {kept}/{proposed}" if proposed else f"no drafts ({last.get('reason') or 'not reported'})"
+        elapsed_ms = int((time.monotonic() - started) * 1000)
+        print(f"  {index:>2}/10  {word_count:>3} prompt words · TTFT {_fmt_ms(ttft_ms)} · total {_fmt_ms(elapsed_ms)} · {spec}")
+
+    print()
+    print(f"{GLYPH_DONE} benchmark finished: {completed} completed, {failed} failed")
+    print(dim(f"local speculation: {accepted}/{drafted} accepted draft tokens" if drafted
+              else "no draft tokens were reported during this run"))
+    print(dim("Public API metrics refresh on the next node heartbeat, usually within 15 seconds."))
 
 
 def interactive_session(gateway: str, args: argparse.Namespace) -> None:
     print_banner_box("the commons. belonging to everyone and no one.")
     print()
-    print(dim(f"  {RELEASE} — v{VERSION}"))
+    print(dim(f"  {RELEASE} · v{VERSION} Beta"))
     print(dim("you're in the interactive session. type a question, or a /command."))
     print(build_repl_help())
     print()
@@ -3341,6 +3428,9 @@ def interactive_session(gateway: str, args: argparse.Namespace) -> None:
             continue
         if line == "/status":
             cmd_status(gateway, False)
+            continue
+        if line == "/benchmark":
+            cmd_benchmark(session_model, local=session_local)
             continue
         if line == "/peers" or line.startswith("/peers "):
             rest = line.split()[1:]
@@ -3420,7 +3510,7 @@ def main() -> None:
     parser.add_argument("--model", default=None, help="join: a layer-network model to serve (qwen3-8b, bonsai-8b, bonsai-27b, bonsai-2-9b, bonsai-2-27b), same as --network NAME")
     parser.add_argument("--auto", action="store_true")
     parser.add_argument("--local", action="store_true")
-    parser.add_argument("--legacy", action="store_true", help="ask/status/peers/recommend/demand/contrib/leave: use the old gateway instead of the layer network (same as COMMON_LEGACY_GATEWAY=1)")
+    parser.add_argument("--legacy", action="store_true", help="Retired: talk to the old whole-model gateway (same as COMMON_LEGACY_GATEWAY=1). That gateway is gone; omit this flag")
     parser.add_argument("--json", action="store_true")
     parser.add_argument("-q", "--quiet", action="store_true")
     parser.add_argument("-v", "--verbose", action="store_true")
@@ -3462,6 +3552,8 @@ def main() -> None:
     parser.add_argument("-h", "--help", action="store_true")
     parser.add_argument("--version", action="store_true")
     args = parser.parse_args()
+    if args.verb:
+        args.verb = args.verb.lower()
 
     _ARGS_NO_COLOR[0] = args.no_color
 
@@ -3480,7 +3572,7 @@ def main() -> None:
 
     if args.version:
         print_wordmark()
-        print(dim(f"  {RELEASE} — v{VERSION}"))
+        print(dim(f"  {RELEASE} · v{VERSION} Beta"))
         print(dim("  Copyright (C) 2026 Common AI Inc — AGPL-3.0, no warranty"))
         return
 
@@ -3495,7 +3587,44 @@ def main() -> None:
         return
 
     if args.verb == "ask":
-        question = " ".join(args.rest)
+        # `rest` is argparse.REMAINDER, so flags typed after the verb (the README's
+        # `common ask --temperature 0.7 "..."`) were sent as part of the question and
+        # silently ignored. Take the ask flags that come before the question; anything
+        # after the first non-flag token is the question, untouched.
+        rest = list(args.rest or [])
+        while rest and rest[0].startswith("-"):
+            flag = rest[0]
+            if flag in ("--temperature", "--model") and len(rest) > 1:
+                if flag == "--temperature":
+                    try:
+                        args.temperature = float(rest[1])
+                    except ValueError:
+                        print(red(f"✗ --temperature needs a number, not '{rest[1]}'"), file=sys.stderr)
+                        sys.exit(1)
+                else:
+                    args.model = rest[1]
+                rest = rest[2:]
+            elif flag.startswith("--temperature=") or flag.startswith("--model="):
+                key, _, value = flag[2:].partition("=")
+                if key == "temperature":
+                    try:
+                        args.temperature = float(value)
+                    except ValueError:
+                        print(red(f"✗ --temperature needs a number, not '{value}'"), file=sys.stderr)
+                        sys.exit(1)
+                else:
+                    args.model = value
+                rest = rest[1:]
+            elif flag in ("--json", "--local", "-q", "--quiet", "-v", "--verbose"):
+                attr = {"-q": "quiet", "-v": "verbose"}.get(flag, flag[2:])
+                setattr(args, attr, True)
+                rest = rest[1:]
+            elif flag == "--":
+                rest = rest[1:]
+                break
+            else:
+                break
+        question = " ".join(rest)
         if not question:
             print(red("✗ ask needs a question: common ask \"...\""), file=sys.stderr)
             sys.exit(1)
@@ -3559,5 +3688,89 @@ def main() -> None:
         sys.exit(1)
 
 
+class _ErrorOutput:
+    """Keep a bounded copy of stderr without changing what the terminal sees."""
+
+    def __init__(self, stream):
+        self.stream = stream
+        self.text = ""
+
+    def write(self, value):
+        self.text = (self.text + value)[-4000:]
+        return self.stream.write(value)
+
+    def __getattr__(self, name):
+        return getattr(self.stream, name)
+
+
+def _bug_report_url(error: str) -> str:
+    error = re.sub(r"\x1b\[[0-9;]*m", "", error)
+    error = error.replace(str(Path.home()), "~")
+    # Errors can contain request URLs or credentials. Never include URL query
+    # strings or common token forms in the browser's address/history.
+    error = re.sub(r"(https?://)[^\s/@]+:[^\s/@]+@", r"\1[redacted]@", error)
+    error = re.sub(r"(https?://[^\s?#]+)[?#][^\s]*", r"\1?[redacted]", error)
+    error = re.sub(r"(?i)(bearer\s+)\S+", r"\1[redacted]", error)
+    error = re.sub(r"(?i)((?:[\w-]*(?:token|password|secret)|api[_-]?key)\s*[=:]\s*)[^\s,;]+",
+                   r"\1[redacted]", error)
+    # Bound the encoded payload too: browser URL limits count escaped bytes.
+    while len(urllib.parse.quote(error, safe="")) > 5000:
+        error = error[len(error) // 4:]
+    title = "CLI bug: " + (error.strip().splitlines()[-1][:100] if error.strip() else "unexpected error")
+    body = (f"## Error\n```text\n{error}\n```\n\n"
+            f"## Environment\n- Common: {VERSION}\n"
+            f"- OS: {platform.system()} {platform.release()}\n"
+            f"- Python: {platform.python_version()}\n\n"
+            "## Steps to reproduce\n<!-- Describe what you were doing. Review the error for private information before submitting. -->\n")
+    return f"https://github.com/{REPO}/issues/new?" + urllib.parse.urlencode({"title": title, "body": body})
+
+
+def _offer_bug_report(error: str) -> None:
+    if not sys.stdin.isatty() or not sys.stderr.isatty():
+        return
+    try:
+        print("Would you like to report this bug? [y/N] ", end="", file=sys.stderr, flush=True)
+        if input().strip().lower() not in ("y", "yes"):
+            return
+        url = _bug_report_url(error)
+        print("Opening a GitHub issue draft. Review it before submitting.", file=sys.stderr)
+        try:
+            opened = webbrowser.open(url)
+        except Exception:
+            opened = False
+        if not opened:
+            print(f"Open this link to report the bug:\n{url}", file=sys.stderr)
+    except (EOFError, KeyboardInterrupt, OSError):
+        return
+
+
+def cli(run=None) -> None:
+    original_stderr = sys.stderr
+    captured = _ErrorOutput(original_stderr)
+    sys.stderr = captured
+    try:
+        (run or main)()
+    except SystemExit as exc:
+        # argparse uses 2 for invalid usage; successful exits need no report.
+        if exc.code not in (None, 0, 2):
+            detail = captured.text or str(exc.code)
+            if isinstance(exc.code, str):
+                print(exc.code, file=original_stderr)
+            _offer_bug_report(detail)
+            if isinstance(exc.code, str):
+                raise SystemExit(1) from None
+        raise
+    except KeyboardInterrupt:
+        raise SystemExit(130) from None
+    except Exception:
+        detail = traceback.format_exc()
+        print(detail, end="", file=original_stderr)
+        _offer_bug_report(detail)
+        raise SystemExit(1) from None
+    finally:
+        sys.stderr = original_stderr
+
+
 if __name__ == "__main__":
-    main()
+    cli()
+

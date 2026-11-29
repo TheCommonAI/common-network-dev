@@ -25,7 +25,12 @@ import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, closing
+from http.client import HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+from commonnet.fallback import FallbackUnavailable
+from commonnet import web_search
 
 DEFAULT_PORT = 11440
 MAX_BODY_BYTES = 1 << 20
@@ -34,10 +39,21 @@ HARD_MAX_TOKENS = 4096
 DEFAULT_TEMPERATURE = 0.7   # a request with no "temperature" is sampled, so it never speculates; `common ask` sends 0
 DEFAULT_DRAFT = "mlx-community/Qwen3-0.6B-4bit"
 TORCH_DRAFT = "Qwen/Qwen3-0.6B"
+_USE_NETWORK_GATEWAY = object()
 
 
-def build_default_drafter(target_tokenizer):
+def build_default_drafter(target_tokenizer, repos=None):
     """(drafter, repo): MlxDrafter when mlx_lm imports, else TorchDrafter. Raises if neither can load."""
+    repos = repos or {}
+    if repos:
+        from commonnet.hybrid_draft import HybridMlxDrafter, HybridTorchDrafter
+        try:
+            import mlx_lm
+        except ImportError:
+            repo = repos["torch"]
+            return HybridTorchDrafter(repo, target_tokenizer=target_tokenizer), repo
+        repo = repos["mlx"]
+        return HybridMlxDrafter(repo, target_tokenizer=target_tokenizer), repo
     try:
         import mlx_lm  # noqa: F401
     except Exception:
@@ -51,8 +67,6 @@ CHAIN_CAPABILITY = "chain_v1"   # a hop that can verify drafts (chain_step with 
 def draft_enabled() -> bool:
     """COMMONNET_DRAFT=0 (or false/off/no) turns the default-on drafter off."""
     return os.environ.get("COMMONNET_DRAFT", "1").strip().lower() not in ("0", "false", "off", "no")
-
-
 DEFAULT_MAX_CONTEXT = 8192
 STOP_TOKENS = ("<|im_end|>", "<|endoftext|>")
 
@@ -124,7 +138,11 @@ def parse_request(body: dict) -> dict:
     max_tokens = number("max_tokens", None, 1, HARD_MAX_TOKENS, int)
     if max_tokens is None:
         max_tokens = number("max_completion_tokens", DEFAULT_MAX_TOKENS, 1, HARD_MAX_TOKENS, int)
+    search_enabled = body.get("web_search", True)
+    if not isinstance(search_enabled, bool):
+        raise ApiError(400, "web_search must be a boolean")
     return {"messages": clean, "max_tokens": max_tokens,
+            "web_search": search_enabled,
             "temperature": number("temperature", DEFAULT_TEMPERATURE, 0.0, 2.0),
             "top_p": number("top_p", 1.0, 0.0001, 1.0), "seed": number("seed", None, 0, 2 ** 63 - 1, int),
             "stream": bool(body.get("stream", False)),
@@ -142,7 +160,6 @@ class NetworkBackend:
     last_spec = None      # SpecStats of the last speculative request
     last_reason = None    # why the last request did not speculate (None when it did)
     last_k = 0
-    draft_note = "off"    # why speculation is off (or what is on), set in __init__
     _auto_failed = False
 
     def __init__(self, network, checkpoint: str | None = None, *, fmt: str = "mlx4", hidden_dtype=None,
@@ -168,6 +185,9 @@ class NetworkBackend:
         self.stop_ids = self._stop_ids()
         self._dtype = hidden_dtype or torch.float32
         self._worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="commonnet-client")
+        self._route_transport = None
+        self._route_signature = None
+        self._closed = False
 
         def load():
             from commonnet.client4 import Client4
@@ -178,17 +198,23 @@ class NetworkBackend:
         self.client = self._worker.submit(load).result()
         self.draft_k, self.drafter, self.draft_note = draft_k, None, "off"
         no_spec = manifest.model.get("no_speculation")
+        self.draft_repos = manifest.model.get("draft_repos")
+        self.recurrent_rollback = manifest.model.get("speculative_rollback") == "recurrent_rollback_v1"
         # Default-on speculation: the drafter loads on the first eligible request, not at startup.
         self.auto_draft = bool(auto_draft) and not draft and not no_spec and draft_enabled()
         self._auto_failed = False
         self._drafter_factory = None   # tests replace it; default builds an MlxDrafter on the worker thread
         if self.auto_draft:
-            self.draft_note = f"on, loads on first greedy request ({DEFAULT_DRAFT}, k={draft_k})"
+            draft_name = (self.draft_repos or {}).get("mlx", DEFAULT_DRAFT)
+            self.draft_note = f"on, loads on first greedy request ({draft_name}, k={draft_k})"
         if draft and no_spec:   # the network itself says speculation cannot work on this model
             self.draft_note = f"off: {no_spec}"[:300]
             print(f"speculative decoding is off: {self.draft_note}", file=sys.stderr, flush=True)
         elif draft:
             def load_drafter():
+                if self.recurrent_rollback:
+                    from commonnet.hybrid_draft import HybridMlxDrafter
+                    return HybridMlxDrafter(draft, target_tokenizer=self.tokenizer)
                 from commonnet.speculative import MlxDrafter
                 return MlxDrafter(draft, target_tokenizer=self.tokenizer)
             try:   # no drafter is never fatal: requests then use plain decoding
@@ -212,83 +238,81 @@ class NetworkBackend:
 
     def stream(self, prompt_ids, max_tokens, temperature, top_p, seed):
         """An iterator of token ids with .close(). The route and transport are built on the worker thread."""
-        return _WorkerStream(self._worker, self._generate, (prompt_ids, max_tokens, temperature, top_p, seed))
+        tracking = {}
+        stream = _WorkerStream(self._worker, self._generate,
+                               (prompt_ids, max_tokens, temperature, top_p, seed, tracking))
+        stream.speculative_stats = tracking
+        return stream
 
-    def _generate(self, prompt_ids, max_tokens, temperature, top_p, seed):
-        endpoints, transport = self.network.plan()
+    def _generate(self, prompt_ids, max_tokens, temperature, top_p, seed, tracking=None):
+        endpoints, planned_transport = self.network.plan()
+        signature = self._transport_signature(endpoints, planned_transport)
+        if self._route_transport is not None and signature == self._route_signature:
+            # plan() creates a fresh transport to reflect current membership.
+            # When the route is unchanged, keep the established peer clients
+            # and their direct links, and discard only the unused wrapper.
+            planned_transport.shutdown()
+            transport = self._route_transport
+            self.network._last_transport = transport
+        else:
+            if self._route_transport is not None:
+                self._route_transport.shutdown()
+            transport = planned_transport
+            self._route_transport = transport
+            self._route_signature = signature
         self.client.transport = transport
         self.last_spec, self.last_reason, self.last_k = None, None, 0
-        try:
-            if not temperature and self.auto_draft and not self._pipe_failed and self.client._use_ids(endpoints):
-                try:
-                    self._ensure_pipe()
-                except Exception as e:   # no drafter model here: the other paths still answer
-                    self._pipe_failed = True
-                    self.draft_note = f"off: {type(e).__name__}: {e}"[:300]
-                else:
-                    yield from self._pipelined(endpoints, prompt_ids, max_tokens)
-                    return
-            drafter = self.drafter if self.drafter is not None else self._lazy_drafter(endpoints, transport, temperature)
-            if drafter is None:
-                if self.last_reason is None:
-                    self.last_reason = self.draft_note
-                yield from self.client.generate_stream(endpoints, prompt_ids, max_tokens, temperature=temperature,
-                                                       top_p=top_p, seed=seed, stop_ids=self.stop_ids)
-                return
-            from commonnet import speculative
-            stats = speculative.SpecStats()
-            self.last_spec, self.last_k = stats, self.draft_k
-            yield from speculative.generate_stream(self.client, endpoints, prompt_ids, max_tokens, drafter=drafter,
-                                                   k=self.draft_k, temperature=temperature, top_p=top_p, seed=seed,
-                                                   stop_ids=self.stop_ids, stats=stats)
-        finally:
-            transport.shutdown()
+        drafter = self.drafter if self.drafter is not None else self._lazy_drafter(endpoints, transport, temperature)
+        if drafter is None:
+            if self.last_reason is None:
+                self.last_reason = self.draft_note
+            yield from self.client.generate_stream(endpoints, prompt_ids, max_tokens, temperature=temperature,
+                                                   top_p=top_p, seed=seed, stop_ids=self.stop_ids)
+            return
+        from commonnet import speculative
+        stats = speculative.SpecStats()
+        self.last_spec, self.last_k = stats, self.draft_k
+        if tracking is not None:
+            tracking["stats"] = stats
+        yield from speculative.generate_stream(self.client, endpoints, prompt_ids, max_tokens, drafter=drafter,
+                                               k=self.draft_k, temperature=temperature, top_p=top_p, seed=seed,
+                                               stop_ids=self.stop_ids, stats=stats)
 
-    _pipe = None          # the Common Flash drafter as the pipeline's proposer, built on the first greedy request
-    _pipe_gate = None     # the learned gate: it keeps learning across requests
-    _pipe_failed = False
+    @staticmethod
+    def _transport_signature(endpoints, transport):
+        """Values that make reusing peer connections safe across requests."""
+        def freeze(value):
+            if isinstance(value, dict):
+                return tuple(sorted((freeze(k), freeze(v)) for k, v in value.items()))
+            if isinstance(value, (list, tuple)):
+                return tuple(freeze(item) for item in value)
+            if isinstance(value, set):
+                return tuple(sorted(freeze(item) for item in value))
+            if value is None or isinstance(value, (str, int, float, bool, bytes)):
+                return value
+            return repr(value)
 
-    def _ensure_pipe(self):
-        if self._pipe is None:
-            from commonnet.optimistic import Gate
-            from commonnet.speculative import FlashStep
-            self._pipe = FlashStep(DEFAULT_DRAFT, target_tokenizer=self.tokenizer)
-            self._pipe_gate = Gate(2)
-        return self._pipe
+        return (
+            tuple((ep.name, ep.start, ep.end) for ep in endpoints),
+            freeze(transport.urls), freeze(transport._tokens),
+            freeze(transport._default_token), freeze(transport._replicas),
+            freeze(transport._local_urls), freeze(transport._kw),
+            transport._activation_codec,
+        )
 
-    def _pipelined(self, endpoints, prompt_ids, max_tokens):
-        """Greedy requests: the pipeline (commonnet/pipeline.py), Common Flash proposing and the gate learning from the
-        network's answers. A retraction is yielded as ("retract", count, tokens) for the reply to apply to the text it
-        has already sent."""
-        from commonnet.optimistic import OptimisticSpeculator
-        from commonnet.pipeline import NetworkVerifier
-        proposer = self._ensure_pipe()
-        proposer.reset()
-        run = OptimisticSpeculator(proposer.step, NetworkVerifier(self.client, endpoints), self._pipe_gate,
-                                   k=self.draft_k, depth=2, tau=0.0, workers=1)
-        self.last_spec, self.last_k = None, self.draft_k
-        # Run the stream to its end, so every block is verified and the last corrections land; send only what falls within
-        # max_tokens. `visible` follows the run's text event by event; the reply gets its first max_tokens.
-        limit, visible = max_tokens, []
-        try:
-            for event in run.stream(prompt_ids, max_tokens):
-                if event[0] == "emit":
-                    if event[1] in self.stop_ids:
-                        break
-                    visible.append(event[1])
-                    if len(visible) <= limit:
-                        yield event[1]
-                    continue
-                _, removed, fix = event
-                before = min(len(visible), limit)
-                keep = len(visible) - removed
-                del visible[keep:]
-                visible.extend(fix)
-                kept = min(keep, limit)
-                if before - kept or visible[kept:limit]:
-                    yield ("retract", before - kept, visible[kept:limit])
-        finally:
-            run.close()
+    def close(self) -> None:
+        """Close warm peer connections and the generation worker at node shutdown."""
+        if self._closed:
+            return
+        def close_transport():
+            if self._route_transport is not None:
+                self._route_transport.shutdown()
+                self._route_transport = None
+                self._route_signature = None
+
+        self._worker.submit(close_transport).result()
+        self._worker.shutdown(wait=True)
+        self._closed = True
 
     def _lazy_drafter(self, endpoints, transport, temperature):
         """The default-on drafter, or None for plain decoding. Never raises: any doubt means plain decoding.
@@ -304,12 +328,13 @@ class NetworkBackend:
         if temperature and temperature > 0:
             self.last_reason = "not greedy (temperature > 0): sampled requests do not speculate"
             return None
-        from commonnet.localfront import FRONT_NAME
         try:
             for i, ep in enumerate(endpoints):
-                if getattr(ep, "name", None) == FRONT_NAME:   # this machine's own layers: nothing to ask over the wire
-                    continue
-                if CHAIN_CAPABILITY not in transport.capabilities(ep):
+                caps = transport.capabilities(ep)
+                if getattr(self, "recurrent_rollback", False) and "recurrent_rollback_v1" not in caps:
+                    self.last_reason = f"hop {i} lacks recurrent-state rollback support; update this peer"
+                    return None
+                if CHAIN_CAPABILITY not in caps:
                     name = ep.get("url") or ep.get("peer") if isinstance(ep, dict) else None
                     self.last_reason = f"hop {i}{' (' + str(name) + ')' if name else ''} lacks {CHAIN_CAPABILITY}"
                     return None
@@ -320,17 +345,12 @@ class NetworkBackend:
             repo = [DEFAULT_DRAFT]
 
             def build():
-                d, repo[0] = build_default_drafter(self.tokenizer)
+                repos = getattr(self, "draft_repos", None)
+                d, repo[0] = (build_default_drafter(self.tokenizer, repos) if repos
+                              else build_default_drafter(self.tokenizer))
                 return d
-            flash = (self._drafter_factory or build)()
-            front = getattr(transport, "local_front", None)
-            if front is None:   # no local front on this machine: Common Flash alone
-                self.drafter = flash
-                self.draft_note = f"on ({repo[0]}, k={self.draft_k})"
-            else:               # Common Flash proposes, this machine's first layers check each draft
-                from commonnet.speculative import CombinedDrafter, FrontDrafter
-                self.drafter = CombinedDrafter(flash, FrontDrafter(front, self.client._logits))
-                self.draft_note = f"on ({repo[0]} checked by the local front, layers 0-{front.end}, k={self.draft_k})"
+            self.drafter = (self._drafter_factory or build)()
+            self.draft_note = f"on ({repo[0]}, k={self.draft_k})"
             return self.drafter
         except Exception as e:   # mlx_lm missing, out of memory, tokenizer mismatch, no network...
             self._auto_failed = True
@@ -351,8 +371,28 @@ class NetworkBackend:
 
     def health(self) -> dict:
         status = dict(self.network.status())
+        fallback_from = getattr(self.network, "_fallback_from", None)
+        if fallback_from:
+            status["fallback_from"] = fallback_from
         status["speculation"] = self.speculation()
         return status
+
+
+def select_api_network(network, hardware, candidates=None, gateway=_USE_NETWORK_GATEWAY):
+    """Choose one manifest and route together, before loading its tokenizer and client checkpoint."""
+    from commonnet.fallback import available_bonsai_networks, select_network_with_bonsai_fallback
+    from commonnet.netclient import Network
+
+    original_id = network.manifest.id
+    selected, fallback = select_network_with_bonsai_fallback(
+        network,
+        candidates if candidates is not None else lambda: available_bonsai_networks(
+            Network, network.gateway if gateway is _USE_NETWORK_GATEWAY else gateway),
+        hardware,
+    )
+    if fallback:
+        selected._fallback_from = original_id
+    return selected, fallback
 
 
 class LazyBackend:
@@ -402,13 +442,22 @@ class LazyBackend:
         return self._need().stream(prompt_ids, max_tokens, temperature, top_p, seed)
 
     def health(self) -> dict:
-        status = dict(self.network.status())
+        backend = self._backend
+        if backend is not None and hasattr(backend, "health"):
+            status = dict(backend.health())
+        else:
+            status = dict(self.network.status())
         status["ready"] = self.ready
         if self.error:
             status["error"] = self.error
-        if self._backend is not None and hasattr(self._backend, "speculation"):
-            status["speculation"] = self._backend.speculation()
+        if backend is not None and hasattr(backend, "speculation"):
+            status["speculation"] = backend.speculation()
         return status
+
+    def close(self) -> None:
+        backend = self._backend
+        if backend is not None and hasattr(backend, "close"):
+            backend.close()
 
 
 class _NoTransport:
@@ -473,7 +522,7 @@ def _classify(error: Exception) -> ApiError:
     return ApiError(500, f"{type(error).__name__}: {error}", "server_error")
 
 
-def make_handler(backend, *, max_context: int = DEFAULT_MAX_CONTEXT):
+def make_handler(backend, *, max_context: int = DEFAULT_MAX_CONTEXT, metrics=None):
     class Handler(BaseHTTPRequestHandler):
         server_version = "commonnet-serve/0.1"
         disable_nagle_algorithm = True   # stream each token to the reader as soon as it is written
@@ -505,6 +554,7 @@ def make_handler(backend, *, max_context: int = DEFAULT_MAX_CONTEXT):
                 self._json(404, ApiError(404, f"no endpoint {path}", "not_found").body())
 
         def do_POST(self):
+            started = time.monotonic()
             path = self.path.split("?", 1)[0]
             if path not in ("/v1/chat/completions", "/chat/completions"):
                 self._json(404, ApiError(404, f"no endpoint {path}", "not_found").body())
@@ -520,66 +570,155 @@ def make_handler(backend, *, max_context: int = DEFAULT_MAX_CONTEXT):
                 if not isinstance(body, dict):
                     raise ApiError(400, "body must be a JSON object")
                 req = parse_request(body)
-                try:
-                    prompt_ids = backend.encode_chat(req["messages"], req["template_kwargs"])
-                except ApiError:
-                    raise
-                except Exception as e:
-                    raise ApiError(400, f"cannot build a prompt from these messages: {e}") from None
-                if len(prompt_ids) + req["max_tokens"] > max_context:
-                    raise ApiError(400, f"prompt ({len(prompt_ids)} tokens) plus max_tokens ({req['max_tokens']}) is over "
-                                        f"this server's context limit of {max_context}", code="context_length_exceeded")
-                stream = backend.stream(prompt_ids, req["max_tokens"], req["temperature"], req["top_p"], req["seed"])
             except Exception as e:
                 err = _classify(e)
                 self._json(err.status, err.body())
                 return
-            model = body.get("model") if isinstance(body.get("model"), str) else backend.model_name
-            if req["stream"]:
-                # Read the first token before sending any headers: a missing route or a dead peer at the start
-                # is then a proper HTTP error, not an error event inside a 200 stream.
-                try:
+            with ExitStack() as cleanup:
+                self._complete(body, req, started, cleanup)
+
+        def _encode(self, messages, template_kwargs):
+            try:
+                return backend.encode_chat(messages, template_kwargs)
+            except ApiError:
+                raise
+            except Exception as e:
+                raise ApiError(400, f"cannot build a prompt from these messages: {e}") from None
+
+        def _complete(self, body, req, started, cleanup):
+            messages, template_kwargs = req["messages"], req["template_kwargs"]
+            max_tokens = req["max_tokens"]
+            allow_search = (
+                req["web_search"] and backend.model_name == "Nanbeige4.3-33B"
+                and os.environ.get("COMMONNET_WEB_SEARCH", "1").strip().lower() not in ("0", "false", "off", "no")
+                and template_kwargs.get("enable_thinking") is False
+                and not {"tools", "chat_template"}.intersection(template_kwargs)
+            )
+
+            def generate(prompt_ids):
+                return cleanup.enter_context(closing(backend.stream(
+                    prompt_ids, max_tokens, req["temperature"], req["top_p"], req["seed"])))
+
+            try:
+                if allow_search:
+                    prompt_ids = self._encode(web_search.with_instructions(messages, web_search.SEARCH_INSTRUCTIONS),
+                                              {**template_kwargs, "tools": [web_search.TOOL], "tool_call_format": "xml"})
+                    allow_search = len(prompt_ids) + max_tokens <= max_context
+                if not allow_search:
+                    prompt_ids = self._encode(messages, template_kwargs)
+                if len(prompt_ids) + max_tokens > max_context:
+                    raise ApiError(400, f"prompt ({len(prompt_ids)} tokens) plus max_tokens ({max_tokens}) is over "
+                                        f"this server's context limit of {max_context}", code="context_length_exceeded")
+                raw = stream = generate(prompt_ids)
+                usage = {"prompt_tokens": len(prompt_ids), "completion_tokens": 0}
+                if allow_search:
+                    initial = raw
+                    if req["stream"]:
+                        # Surface route failures before SSE headers, without waiting for a lookup to finish.
+                        try:
+                            first = next(raw, _END)
+                        except Exception:
+                            if metrics is not None:
+                                metrics.record(outcome="failed", count=0, first=None, last=None,
+                                               started=started, ended=time.monotonic())
+                            raise
+                        initial = () if first is _END else itertools.chain((first,), raw)
+                    stream = self._search_reply(raw, initial, generate, req, usage)
+                if metrics is not None:
+                    from commonnet.metrics import MeasuredStream
+                    tracking = getattr(raw, "speculative_stats", None)
+                    stream = cleanup.enter_context(closing(MeasuredStream(
+                        stream, metrics, started,
+                        speculative_stats=(lambda: tracking.get("stats")) if tracking is not None else None)))
+                elif allow_search:
+                    cleanup.enter_context(closing(stream))
+                tokens = stream
+                if req["stream"] and not allow_search:
                     first = next(stream, _END)
-                except Exception as e:
-                    stream.close()
-                    err = _classify(e)
-                    self._json(err.status, err.body())
+                    tokens = () if first is _END else itertools.chain((first,), stream)
+            except Exception as e:
+                err = _classify(e)
+                self._json(err.status, err.body())
+                return
+
+            model = body.get("model") if isinstance(body.get("model"), str) else backend.model_name
+            try:
+                if req["stream"]:
+                    self._stream_reply(tokens, req, model)
+                else:
+                    self._plain_reply(tokens, usage, req, model)
+            except (BrokenPipeError, ConnectionResetError):
+                pass  # the caller went away: ExitStack closes any active generation
+
+        def _search_reply(self, raw, tokens, generate, req, usage):
+            decoder = TextStream(backend.tokenizer)
+            prefix = ""
+            for token in tokens:
+                prefix += decoder.push(token)
+                candidate = prefix.lstrip()
+                if candidate.startswith(web_search.OPEN_CALL):
+                    if web_search.CLOSE_CALL in candidate or len(decoder.ids) >= web_search.MAX_CALL_TOKENS:
+                        break
+                elif not web_search.OPEN_CALL.startswith(candidate) or len(decoder.ids) >= web_search.MAX_CALL_TOKENS:
+                    yield from decoder.ids
+                    yield from tokens
                     return
-                self._stream_reply(stream, first, prompt_ids, req, model)
             else:
-                self._plain_reply(stream, prompt_ids, req, model)
+                candidate = (prefix + decoder.flush()).lstrip()
+                if not candidate.startswith(web_search.OPEN_CALL):
+                    yield from decoder.ids
+                    return
+
+            raw.close()
+            usage["completion_tokens"] += len(decoder.ids)
+            end = candidate.find(web_search.CLOSE_CALL)
+            query = web_search.parse_call(candidate[:end + len(web_search.CLOSE_CALL)]) if end >= 0 else None
+            messages = req["messages"]
+            instructions = web_search.ANSWER_INSTRUCTIONS
+            if query is None:
+                instructions += " The web search request could not be read."
+            else:
+                try:
+                    results = web_search.search(query)
+                    error = None if results else "No web search results were returned."
+                except (OSError, HTTPException):
+                    results, error = [], "The web search provider was unavailable."
+                messages = [*messages, {"role": "assistant", "content": "", "tool_calls": [
+                    {"function": {"name": "web_search", "arguments": {"query": query}}}]},
+                    web_search.result_message(results, error)]
+            prompt_ids = self._encode(web_search.with_instructions(messages, instructions), req["template_kwargs"])
+            if len(prompt_ids) + req["max_tokens"] > max_context:
+                instructions += " Search results did not fit in this request."
+                prompt_ids = self._encode(web_search.with_instructions(req["messages"], instructions), req["template_kwargs"])
+                if len(prompt_ids) + req["max_tokens"] > max_context:
+                    prompt_ids = self._encode(req["messages"], req["template_kwargs"])
+            usage["prompt_tokens"] += len(prompt_ids)
+            yield from generate(prompt_ids)
 
         def _finish(self, count: int, req: dict, stopped: bool) -> str:
             return "length" if (count >= req["max_tokens"] and not stopped) else "stop"
 
-        def _plain_reply(self, stream, prompt_ids, req, model):
-            ids = []
+        def _plain_reply(self, tokens, usage, req, model):
+            text = TextStream(backend.tokenizer)
+            pieces, count = [], 0
             try:
-                for item in stream:
-                    if isinstance(item, tuple):
-                        _, removed, fix = item
-                        del ids[len(ids) - removed:]
-                        ids.extend(fix)
-                    else:
-                        ids.append(item)
-                text = TextStream(backend.tokenizer)
-                pieces = [text.push(token_id) for token_id in ids]
+                for token_id in tokens:
+                    count += 1
+                    pieces.append(text.push(token_id))
                 pieces.append(text.flush())
-                count = len(ids)
             except Exception as e:
-                stream.close()
                 err = _classify(e)
                 self._json(err.status, err.body())
                 return
+            usage["completion_tokens"] += count
             self._json(200, {
                 "id": "chatcmpl-" + uuid.uuid4().hex[:24], "object": "chat.completion", "created": int(time.time()),
                 "model": model,
                 "choices": [{"index": 0, "message": {"role": "assistant", "content": "".join(pieces)},
                              "finish_reason": self._finish(count, req, False)}],
-                "usage": {"prompt_tokens": len(prompt_ids), "completion_tokens": count,
-                          "total_tokens": len(prompt_ids) + count}})
+                "usage": {**usage, "total_tokens": sum(usage.values())}})
 
-        def _stream_reply(self, stream, first, prompt_ids, req, model):
+        def _stream_reply(self, tokens, req, model):
             ident, created = "chatcmpl-" + uuid.uuid4().hex[:24], int(time.time())
 
             def chunk(delta, finish=None):
@@ -600,23 +739,9 @@ def make_handler(backend, *, max_context: int = DEFAULT_MAX_CONTEXT):
             text, count = TextStream(backend.tokenizer), 0
             try:
                 send(chunk({"role": "assistant", "content": ""}))
-                shown_ids = []
-                for item in ([] if first is _END else itertools.chain([first], stream)):
-                    if isinstance(item, tuple):
-                        # the network corrected text already sent: send the whole corrected reply, and rebuild the
-                        # decoder from the corrected ids so later pieces continue from there
-                        _, removed, fix = item
-                        del shown_ids[len(shown_ids) - removed:]
-                        shown_ids.extend(fix)
-                        count = len(shown_ids)
-                        send(chunk({"replace": backend.tokenizer.decode(shown_ids)}))
-                        text = TextStream(backend.tokenizer)
-                        for token_id in shown_ids:
-                            text.push(token_id)
-                        continue
+                for token_id in tokens:
                     count += 1
-                    shown_ids.append(item)
-                    piece = text.push(item)
+                    piece = text.push(token_id)
                     if piece:
                         send(chunk({"content": piece}))
                 tail = text.flush()
@@ -624,10 +749,8 @@ def make_handler(backend, *, max_context: int = DEFAULT_MAX_CONTEXT):
                     send(chunk({"content": tail}))
                 send(chunk({}, self._finish(count, req, False)))
             except (BrokenPipeError, ConnectionResetError):
-                stream.close()  # the caller went away: stop spending the network's time
                 return
             except Exception as e:
-                stream.close()
                 try:
                     send(_classify(e).body())
                 except OSError:
@@ -640,8 +763,8 @@ def make_handler(backend, *, max_context: int = DEFAULT_MAX_CONTEXT):
     return Handler
 
 
-def make_server(backend, port: int = DEFAULT_PORT, *, max_context: int = DEFAULT_MAX_CONTEXT) -> ThreadingHTTPServer:
-    server = ThreadingHTTPServer(("127.0.0.1", port), make_handler(backend, max_context=max_context))
+def make_server(backend, port: int = DEFAULT_PORT, *, max_context: int = DEFAULT_MAX_CONTEXT, metrics=None) -> ThreadingHTTPServer:
+    server = ThreadingHTTPServer(("127.0.0.1", port), make_handler(backend, max_context=max_context, metrics=metrics))
     server.daemon_threads = True
     return server
 

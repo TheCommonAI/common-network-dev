@@ -65,6 +65,22 @@ def replica_counts(manifest: Manifest, live) -> dict[tuple[int, int], int]:
     return counts
 
 
+def _hop_counts(boundaries, windows, *, reverse=False):
+    """Shortest route distances from the model start, or to the model end."""
+    order = tuple(reversed(boundaries)) if reverse else boundaries
+    distances = {order[0]: 0}
+    for boundary in order:
+        if boundary not in distances:
+            continue
+        for first, last in windows:
+            source, target = (last, first) if reverse else (first, last)
+            if source == boundary:
+                distance = distances[boundary] + 1
+                if target not in distances or distance < distances[target]:
+                    distances[target] = distance
+    return distances
+
+
 def choose_window(manifest: Manifest, live, gib: float, backend: str, me: str | None = None,
                   cached: dict | None = None) -> tuple[int, int]:
     """The window a joining peer with `gib` of memory should serve.
@@ -76,6 +92,9 @@ def choose_window(manifest: Manifest, live, gib: float, backend: str, me: str | 
     window has some, finishing what is on disk comes first: a window that covers a stage nobody serves still beats
     one that does not, and among those the most cached wins; with no uncovered stage the most cached wins, then
     the old order. With nothing cached the old order applies unchanged.
+
+    A planned split (`max_window_layers`) first builds a boundary-aligned route. After that, it prefers exact
+    replicas with the fewest holders, so short end stages also get a second copy.
     """
     others = [r for r in live if r.get("peer") != me]
     cov = coverage(manifest, others)
@@ -83,19 +102,61 @@ def choose_window(manifest: Manifest, live, gib: float, backend: str, me: str | 
     stage_index = {s: i for i, s in enumerate(manifest.stages())}
     candidates = manifest.windows_fitting(gib, backend)
     if not candidates:
-        raise NoWindow(f"{gib:.2f} GiB is too little for even one stage ({manifest.window_gib(*manifest.stages()[0], backend):.2f} GiB)")
+        raise NoWindow(f"{gib:.2f} GiB is too little for even one stage ({manifest.minimum_window_gib(backend):.2f} GiB)")
 
     cached = cached or {}
     use_cache = any(v > 0 for v in cached.values())
     uncovered = {s for s in manifest.stages() if cov[stage_index[s]] == 0}
+    starts, ends = {0}, {manifest.num_layers}
+    planned = bool(manifest.model.get("max_window_layers"))
+    serving = _serving(manifest, others) if planned else []
+    for _ in range(len(serving)):
+        for record in serving:
+            a, b = _window(record)
+            if a in starts:
+                starts.add(b)
+            if b in ends:
+                ends.add(a)
+    # A node with enough memory to merge stages can shorten a fragmented
+    # route. Prefer that over a replica or cached slice while above the target.
+    target_hops = manifest.model.get("target_route_hops")
+    if type(target_hops) is int and target_hops > 0:
+        windows = set(replicas)
+        prefix = _hop_counts(manifest.boundaries, windows)
+        suffix = _hop_counts(manifest.boundaries, windows, reverse=True)
+        current = prefix.get(manifest.num_layers, float("inf"))
+        if current > target_hops:
+            routes = {w: prefix[w[0]] + 1 + suffix[w[1]] for w in candidates
+                      if w[0] in prefix and w[1] in suffix}
+            shortest = min(routes.values(), default=current)
+            if shortest < current:
+                candidates = [w for w in candidates if routes.get(w) == shortest]
+                return min(candidates, key=lambda w: (-cached.get(w, 0), w))
+
+    repeatable = []
+    if planned and manifest.num_layers in starts:
+        repeatable = [w for w in candidates if replicas.get(w, 0)]
+        if repeatable:
+            candidates = repeatable  # extra planned peers provide immediately usable failover replicas
+
+    def chain_rank(w):
+        # A stage can be "covered" by overlapping windows that cannot form a chain.
+        # Planned splits first bridge a usable prefix/suffix, then extend the prefix.
+        if not planned or manifest.num_layers in starts:
+            return ()
+        a, b = w
+        gap = 0 if not uncovered or any(a <= x and y <= b for x, y in uncovered) else 1
+        extends = a in starts and b > max(starts)
+        return (gap, 0 if a in starts and b in ends else 1, 0 if extends else 1, -b if extends else 0)
 
     def key(w):
         score = sum(Fraction(1, 1 + cov[stage_index[s]]) for s in manifest.stages() if w[0] <= s[0] and s[1] <= w[1])
         existing = replicas.get(w, 0)
+        replica_rank = (existing,) if repeatable else ()
         if use_cache:
             gap = 0 if any(w[0] <= s[0] and s[1] <= w[1] for s in uncovered) or not uncovered else 1
-            return (gap, -cached.get(w, 0), -score, -(w[1] - w[0]), 0 if existing else 1, existing, w[0])
-        return (-score, -(w[1] - w[0]), 0 if existing else 1, existing, w[0])
+            return chain_rank(w) + replica_rank + (gap, -cached.get(w, 0), -score, -(w[1] - w[0]), 0 if existing else 1, existing, w[0])
+        return chain_rank(w) + replica_rank + (-score, -(w[1] - w[0]), 0 if existing else 1, existing, w[0])
 
     return min(candidates, key=key)
 

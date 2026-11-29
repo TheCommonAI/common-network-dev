@@ -91,7 +91,7 @@ class Commands(unittest.TestCase):
         def fake_run(command, **kwargs):
             commands.append(command)
             is_check = len(command) > 2 and command[1] == "-c"
-            return mock.Mock(returncode=1 if is_check else 0)
+            return mock.Mock(returncode=1 if is_check and "sys.version_info" not in command[2] else 0)
 
         with tempfile.TemporaryDirectory() as tmp:
             with self.assertRaises(layers.LayersError) as caught:  # installs "succeed", the import check still fails
@@ -104,7 +104,7 @@ class Commands(unittest.TestCase):
         self.assertTrue(any("transformers==5.8.0" in c for c in joined))
 
         def failing(command, **kwargs):
-            return mock.Mock(returncode=1)
+            return mock.Mock(returncode=0 if "sys.version_info" in " ".join(command) else 1)
 
         with tempfile.TemporaryDirectory() as tmp:
             with self.assertRaises(layers.LayersError) as caught:
@@ -121,9 +121,100 @@ class Commands(unittest.TestCase):
             checks = mock.Mock(returncode=1)
             runs = []
             python = layers.ensure_runtime("mac-arm64", source=Path(tmp), current_python="/cur", venv=Path(tmp) / "venv",
-                                           run=lambda c, **k: runs.append(c) or checks, dry_run=True, log=logged.append)
+                                           run=lambda c, **k: runs.append(c) or mock.Mock(returncode=0 if "sys.version_info" in " ".join(c) else 1), dry_run=True, log=logged.append)
             self.assertTrue(all(c[1] == "-c" for c in runs))  # only the import probes ran
             self.assertTrue(any("would run" in line for line in logged))
+
+
+class PythonCompatibility(unittest.TestCase):
+    def test_new_python_falls_back_to_installed_312(self):
+        def run(command, **kwargs):
+            return mock.Mock(returncode=0 if command[0] == "/python3.12" else 1)
+        self.assertEqual(layers.find_runtime_python("/python3.15", run=run,
+                         which=lambda name: "/python3.12" if name == "python3.12" else None),
+                         "/python3.12")
+
+    def test_missing_compatible_python_gives_actionable_error(self):
+        with self.assertRaisesRegex(layers.LayersError, "Install Python 3.12"):
+            layers.find_runtime_python("/python3.15", run=lambda *a, **k: mock.Mock(returncode=1),
+                                       which=lambda name: None)
+
+    def test_failed_new_python_venv_is_preserved_and_replaced(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            venv = Path(tmp) / "venv"
+            old_python = layers.venv_python(venv)
+            old_python.parent.mkdir(parents=True)
+            old_python.touch()
+            commands = []
+            def run(command, **kwargs):
+                commands.append(command)
+                return mock.Mock(returncode=0 if "sys.version_info" in " ".join(command)
+                                 and command[0] == "/python3.12" else 1)
+            with mock.patch.object(layers, "find_runtime_python", return_value="/python3.12"):
+                selected = layers.ensure_runtime("cpu", source=Path(tmp), current_python="/python3.15",
+                                                  venv=venv, run=run, dry_run=True, log=lambda *_: None)
+            self.assertTrue(old_python.is_file())
+            self.assertEqual(selected, str(layers.venv_python(venv.with_name("venv-compatible"))))
+
+    def test_missing_python_automatically_downloads_runtime(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            venv = Path(tmp) / "venv"
+            commands = []
+            def run(command, **kwargs):
+                commands.append(command)
+                return mock.Mock(returncode=0)
+            with mock.patch.object(layers, "can_import", side_effect=[False, True]), \
+                 mock.patch.object(layers, "find_runtime_python", side_effect=layers.LayersError("missing")), \
+                 mock.patch.object(layers, "install_managed_environment") as setup:
+                selected = layers.ensure_runtime("cpu", source=Path(tmp), current_python="/python3.15",
+                                                  venv=venv, run=run, log=lambda *_: None)
+            setup.assert_called_once_with(venv, run=run, dry_run=False, log=mock.ANY)
+            self.assertEqual(selected, str(layers.venv_python(venv)))
+            self.assertFalse(any(c[1:3] == ["-m", "venv"] for c in commands))
+
+    def test_managed_setup_dry_run_never_downloads_or_executes(self):
+        def forbidden(*args, **kwargs):
+            raise AssertionError("dry run performed a mutation")
+        layers.install_managed_environment(Path("/unused"), dry_run=True, run=forbidden,
+                                          urlopen=forbidden, which=lambda _: None, log=lambda *_: None)
+
+    def test_managed_setup_uses_private_python_and_reports_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            uv = Path(tmp) / "uv"
+            uv.touch()
+            run = mock.Mock(return_value=mock.Mock(returncode=1))
+            with self.assertRaisesRegex(layers.LayersError, "Automatic Python setup failed"):
+                layers.install_managed_environment(Path(tmp) / "venv", run=run,
+                                                  which=lambda _: str(uv), log=lambda *_: None)
+            command = run.call_args.args[0]
+            self.assertIn("--managed-python", command)
+            self.assertEqual(command[command.index("--python") + 1], "3.12")
+            self.assertEqual(run.call_args.kwargs["env"]["UV_PYTHON_INSTALL_DIR"], str(layers.HOME_DIR / "python"))
+
+    def test_uv_is_bootstrapped_without_system_python_packages(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            commands = []
+            def run(command, **kwargs):
+                commands.append((command, kwargs))
+                return mock.Mock(returncode=0)
+            fetch = mock.Mock(return_value=io.BytesIO(b"# test installer"))
+            with mock.patch.object(layers, "HOME_DIR", home):
+                layers.install_managed_environment(home / "venv", run=run, which=lambda _: None,
+                                                  urlopen=fetch, log=lambda *_: None)
+            self.assertTrue(fetch.call_args.args[0].startswith("https://astral.sh/uv/install."))
+            self.assertEqual(len(commands), 2)
+            self.assertEqual(commands[0][1]["env"]["UV_UNMANAGED_INSTALL"], str(home / "tools"))
+            self.assertEqual(commands[1][0][-1], str(home / "venv"))
+
+    def test_version_probe_uses_numeric_bounds(self):
+        # Execute the real probe, simulating both sides of the compatibility boundary.
+        for version, accepted in [((3, 9), False), ((3, 10), True), ((3, 12), True),
+                                  ((3, 13), True), ((3, 14), False), ((3, 15), False)]:
+            def run(command, **kwargs):
+                probe = command[2].replace("import sys;", f"import sys; sys.version_info = {version!r};")
+                return subprocess.run([sys.executable, "-c", probe], **kwargs)
+            self.assertEqual(layers.runtime_python_supported("/python", run), accepted)
 
 
 class Source(unittest.TestCase):
@@ -199,7 +290,7 @@ class Run(unittest.TestCase):
                     # Same-size update also exercises invalidation of cached bytecode.
                     replacement = launcher.read_bytes().replace(b"'old'", b"'new'")
                     def fetch(url, timeout):
-                        return io.BytesIO(replacement if url.endswith("layers.py") else b"# sibling\n")
+                        return io.BytesIO(replacement if url.split("?")[0].endswith("layers.py") else b"# sibling\n")
                     with mock.patch.object(join.urllib.request, "urlopen", side_effect=fetch):
                         self.assertTrue(join.refresh_siblings())
                     self.assertEqual(launcher.read_bytes(), replacement)
@@ -309,7 +400,8 @@ class Preflight(unittest.TestCase):
         self.assertEqual(layers.blocking(checks), [])
         self.assertTrue(all(c.ok for c in checks))
         self.assertTrue(any("github.com" in url for url in net.asked))
-        self.assertTrue(any("download.pytorch.org" in url for url in net.asked))
+        if layers.platform.system() in ("Windows", "Linux"):
+            self.assertTrue(any("download.pytorch.org" in url for url in net.asked))
         self.assertTrue(any("pypi.org" in url for url in net.asked))
 
     def test_github_being_blocked_stops_the_join_and_says_how_to_work_around_it(self):
@@ -429,6 +521,20 @@ class JoinFlag(unittest.TestCase):
     def test_help_lists_the_option(self):
         self.assertIn("--network", self._run("--help").stdout)
 
+    def test_network_join_keeps_banner_above_progress_and_forwards_debug(self):
+        output = io.StringIO()
+        output.reconfigure = lambda **kwargs: None
+        def start_network(*args, **kwargs):
+            self.assertIn(join.BANNER, output.getvalue())
+
+        with mock.patch.object(join, "run_network_member", side_effect=start_network) as run, \
+                mock.patch.object(join, "choose_mode", return_value="network"), \
+                mock.patch.object(sys, "stdout", output), \
+                mock.patch.object(sys, "argv", ["join.py", "--no-update", "--foreground", "--debug"]):
+            join.main()
+        run.assert_called_once_with(None, ["--api", "11440", "--auto-direct"], debug=True)
+        self.assertEqual(output.getvalue().count(join.BANNER), 1)
+
     def test_api_is_only_valid_with_the_layer_network(self):
         for other in (["--model", "m"], ["--legacy"], ["--lan"], ["--remove-permanent"]):
             with self.subTest(other=other):
@@ -442,9 +548,9 @@ class JoinFlag(unittest.TestCase):
         with mock.patch.object(join, "run_network_member") as run, \
                 mock.patch.object(join, "choose_mode", return_value="network"), \
                 mock.patch.object(join, "announce_layer_first"), \
-                mock.patch.object(sys, "argv", ["join.py", "--no-update", "--api"]):
+                mock.patch.object(sys, "argv", ["join.py", "--no-update", "--foreground", "--api"]):
             join.main()
-        run.assert_called_once_with(None, ["--api", "11440", "--auto-direct"])
+        run.assert_called_once_with(None, ["--api", "11440", "--auto-direct"], debug=False)
 
     def test_api_is_passed_to_the_node(self):
         for argv, expected in ((["--network"], ["--api", "11440", "--auto-direct"]), (["--network", "--no-api"], ["--auto-direct"]),
@@ -452,28 +558,28 @@ class JoinFlag(unittest.TestCase):
                                (["--network", "https://seed", "--api", "12345"], ["--api", "12345", "--auto-direct"])):
             with self.subTest(argv=argv):
                 with mock.patch.object(join, "run_network_member") as run, \
-                        mock.patch.object(sys, "argv", ["join.py", "--no-update", *argv]):
+                        mock.patch.object(sys, "argv", ["join.py", "--no-update", "--foreground", *argv]):
                     join.main()
-                run.assert_called_once_with(argv[1] if len(argv) > 1 and argv[1].startswith("http") else None, expected)
+                run.assert_called_once_with(argv[1] if len(argv) > 1 and argv[1].startswith("http") else None, expected, debug=False)
 
     def test_layers_is_passed_to_the_node_and_kept_by_a_service(self):
         with mock.patch.object(join, "run_network_member") as run, \
-                mock.patch.object(sys, "argv", ["join.py", "--no-update", "--network", "--layers", "27-36"]):
+                mock.patch.object(sys, "argv", ["join.py", "--no-update", "--foreground", "--network", "--layers", "27-36"]):
             join.main()
-        run.assert_called_once_with(None, ["--api", "11440", "--layers", "27-36", "--auto-direct"])
+        run.assert_called_once_with(None, ["--api", "11440", "--layers", "27-36", "--auto-direct"], debug=False)
         import argparse
         args = argparse.Namespace(network="", api=11440, layers="27-36", no_update=False)
         self.assertIn("--layers=27-36", join._service_argv(args))
 
     def test_local_front_is_passed_to_the_node_and_kept_by_a_service(self):
         with mock.patch.object(join, "run_network_member") as run, \
-                mock.patch.object(sys, "argv", ["join.py", "--no-update", "--network", "--local-front", "auto"]):
+                mock.patch.object(sys, "argv", ["join.py", "--no-update", "--foreground", "--network", "--local-front", "auto"]):
             join.main()
-        run.assert_called_once_with(None, ["--api", "11440", "--local-front", "auto", "--auto-direct"])
+        run.assert_called_once_with(None, ["--api", "11440", "--local-front", "auto", "--auto-direct"], debug=False)
         with mock.patch.object(join, "run_network_member") as run, \
-                mock.patch.object(sys, "argv", ["join.py", "--no-update", "--network"]):
+                mock.patch.object(sys, "argv", ["join.py", "--no-update", "--foreground", "--network"]):
             join.main()
-        run.assert_called_once_with(None, ["--api", "11440", "--auto-direct"])   # off by default: nothing passed
+        run.assert_called_once_with(None, ["--api", "11440", "--auto-direct"], debug=False)   # off by default: nothing passed
         import argparse
         args = argparse.Namespace(network="", api=11440, local_front="9", no_update=False)
         self.assertIn("--local-front=9", join._service_argv(args))

@@ -1,4 +1,4 @@
-"""A peer of the decentralised layer network: what `common join --network` runs. See commonnet/NETWORK.md.
+"""A peer of the decentralised layer network: what `common join --network` runs. See docs/network-contract.md.
 
     python -m commonnet.node --network https://SEED-URL        # learn the manifest from a seed peer
     python -m commonnet.node --network manifest.json --seed https://SEED-URL
@@ -50,7 +50,8 @@ HOME = Path(os.environ.get("COMMON_NETWORK_HOME") or Path.home() / ".common-netw
 NETWORK_ENV = "COMMONNET_NETWORK"
 # The operator fills in always-on peers here once there are any; --seed and the manifest add more.
 DEFAULT_SEEDS: tuple[str, ...] = ()
-DEFAULT_MANIFEST = Path(__file__).resolve().parent / "networks" / "main.json"
+# Beta flagship. Keep main.json as the explicit Qwen3-8B fallback network.
+DEFAULT_MANIFEST = Path(__file__).resolve().parent / "networks" / "nanbeige4.3-33b.json"
 # Short names accepted by common join --network NAME. Keep this explicit so test
 # manifests in the same directory are never exposed as user choices.
 NETWORK_MODELS = {
@@ -59,6 +60,9 @@ NETWORK_MODELS = {
     "bonsai-27b": "bonsai-27b.json",
     "bonsai-2-9b": "bonsai-2-9b.json",
     "bonsai-2-27b": "bonsai-2-27b.json",
+    "nanbeige4.3-33b": "nanbeige4.3-33b.json",
+    "qwen3.5-35b-a3b": "qwen3.5-35b-a3b.json",
+    "qwen3.5-122b-a10b": "qwen3.5-122b-a10b.json",
 }
 # Seeds change without a release: this file on main lists peers that are normally up.
 SEEDS_URL = "https://raw.githubusercontent.com/TheCommonAI/common-network/main/commonnet/networks/seeds.json"
@@ -69,6 +73,10 @@ MOVE_COOLDOWN_SECONDS = 300.0
 TUNNEL_CHECK_SECONDS = 120.0
 TUNNEL_GRACE_SECONDS = 600.0
 TUNNEL_WAIT_SECONDS = 180.0
+TUNNEL_RETRY_SECONDS = 30.0
+# A laptop sleeping suspends this process. Its peers stop hearing renewals and
+# expire it; on resume, refresh discovery and repair a stale tunnel promptly.
+RESUME_GAP_SECONDS = 45.0
 VRAM_RESERVE_GIB = 1.5
 MAC_MEMORY_FRACTION = 0.62
 CPU_AVAILABLE_FRACTION = 0.6  # a CPU-only machine offers min(60% of free RAM, 50% of total RAM)
@@ -216,7 +224,7 @@ def choose_cpu_dtype(manifest, hw: "Hardware", fast_bf16: bool) -> tuple[str, "H
     """
     if fast_bf16:
         return "bfloat16", hw
-    smallest = min(manifest.window_gib(a, b, "cpu") for a, b in manifest.stages())
+    smallest = manifest.minimum_window_gib("cpu")
     half = round(hw.gib / 2, 2)
     if half >= smallest:
         return "float32", replace(hw, gib=half)
@@ -388,16 +396,12 @@ class Node:
                  status: StatusFile | None = None, status_s: float = STATUS_SECONDS,
                  api_port: int | None = None, api_backend=None, no_draft: bool = False,
                  fixed_window: tuple[int, int] | None = None,
-                 direct=None, state_dir=None, decider=None, gateway=None, local_front=None,
-                 lan: bool = False, lan_address: str | None = None):
+                 direct=None, state_dir=None, decider=None, gateway=None, local_front=None):
         # direct (a commonnet.direct.DirectConfig) turns on direct mode: DHT discovery, a TLS block server on a
         # public address, no tunnel unless the node proves unreachable. None (the default) changes nothing.
         self.direct, self.state_dir, self._decider = direct, state_dir, decider
-        # lan: serve on this machine's LAN address over TLS and find the other nodes on the LAN by multicast
-        # (commonnet/net/lan.py). lan_address overrides the address it detects. Off by default.
-        self.lan, self.lan_address, self._lan_beacon = bool(lan), lan_address, None
         # local_front (None | "auto" | "on" | a layer count): also hold layers [0, F) here and run them in the chat client's
-        # process (commonnet/localfront.py). None, the default, changes nothing.
+        # process (commonnet/localfront.py). CLI joins default to auto; None keeps programmatic Node users unchanged.
         self.local_front_setting = local_front
         self.local_front = None
         self._free_gib, self._bench_front = localfront.free_gib, localfront.benchmark_ms
@@ -405,7 +409,7 @@ class Node:
         # gateway (a URL, or None): the rendezvous directory. Peers found there become seeds and DHT contacts, and this
         # node's record is announced there. Absent or failing, nothing changes.
         self.gateway = gateway.rstrip("/") if gateway else None
-        self._pinned = direct is not None or self.gateway is not None or self.lan   # gossip may meet pinned https://IP peers
+        self._pinned = direct is not None or self.gateway is not None   # gossip may meet pinned https://IP peers
         self._dir_records: list = []
         self._gw_check = None
         self.dht = None
@@ -440,13 +444,19 @@ class Node:
         self.no_draft = no_draft
         self._api: dict | None = None  # {"port": int, "ready": bool} once --api is on
         self._api_server = None
+        self._api_runtime_backend = None
         self._api_error: str | None = None
+        self._route_was_ready = None
+        from commonnet.metrics import Metrics
+        self.metrics = Metrics()
+        self._dashboard = None
         self.window: tuple[int, int] | None = None
         self.url: str | None = None
         self.server: BlockServer | None = None
         self._block = None
         self._tunnel_proc = None
         self._tunnel_bad_since: float | None = None
+        self._tunnel_retry_at = 0.0
         self._last_move = 0.0
         self._lock = threading.RLock()
         self._stop = threading.Event()   # set once stop() starts: loops end
@@ -504,11 +514,15 @@ class Node:
                           "state": r.get("state"), "age_s": round(max(0.0, age), 1), "me": r["peer"] == self.identity.peer})
         peers.sort(key=lambda p: (not p["me"], p["window"] or [99, 99], p["peer"]))
         download = self.progress.snapshot() if phase in ("downloading", "moving") else None
+        activity = self.metrics.snapshot()
         return {"v": 1, "state": phase, "network": manifest.id, "model": manifest.model.get("name", manifest.id),
                 "peer": self.identity.peer, "window": None if window is None else list(window),
                 "backend": self.hw.backend, "gib": self.hw.gib, "url": url, "download": download,
                 "stages": [list(w) for w in manifest.stages()], "coverage": placement.coverage(manifest, live),
-                "peers": peers, "error": error, "api": api, "pid": os.getpid(), "ts": time.time()}
+                "peers": peers, "error": error, "api": api, "pid": os.getpid(), "ts": time.time(),
+                "activity": {"window_seconds": 300,
+                             "stage_sessions": sum(b.get("stage_count", 0) for b in activity),
+                             "completed_requests": sum(b.get("completed", 0) for b in activity)}}
 
     def write_status(self) -> None:
         if self._status is None:
@@ -554,6 +568,10 @@ class Node:
     # -- life cycle ----------------------------------------------------------------------------
 
     def start(self) -> "Node":
+        if self.gateway and os.environ.get("COMMONNET_TELEMETRY", "1").lower() not in ("0", "false", "off", "no"):
+            from commonnet.metrics import Reporter
+            self._dashboard = Reporter(self.identity, self.gateway, self._dashboard_snapshot, self.metrics)
+            self._dashboard.start()
         self.log(f"peer {self.identity.peer}: {self.hw.name}, offering {self.hw.gib:.1f} GiB on {self.hw.backend}")
         if self._api_port is not None:
             self._api = {"port": self._api_port, "ready": False}
@@ -584,6 +602,7 @@ class Node:
         self.write_status()
         self.log(preflight.progress(5, f"starting, ready at {self.url}"))
         self.log(f"up at {self.url}")
+        self._log_plan_readiness()
         self._log_direct_capability()
         self.log(f"you are part of the network. A friend can join through you with:  common join --network {self.url}")
         if self._api_port is not None:
@@ -595,13 +614,13 @@ class Node:
             return
         self._stop.set()
         self._leave.set()
-        if self._lan_beacon is not None:
-            self._lan_beacon.stop()
         with self._lock:
             self.state = "leaving"
             if self.phase != "error":
                 self.phase = "leaving"
         self.write_status()
+        if self._dashboard is not None:
+            self._dashboard.stop()
         try:
             self._announce(self.publish())
             self._push_to_peers()
@@ -610,6 +629,12 @@ class Node:
         if self._gossiper is not None:
             self._gossiper.stop()
         self._teardown_api()
+        if self.local_front is not None:
+            try:
+                self.local_front.shutdown()
+            except Exception:
+                pass
+            self.local_front = None
         self._teardown_server()
         self._close_tunnel()
         self._stop_direct()
@@ -624,6 +649,12 @@ class Node:
 
     def request_leave(self) -> None:
         self._leave.set()
+
+    def _dashboard_snapshot(self):
+        with self._lock:
+            return {"network": self.manifest.id, "phase": self.phase, "backend": self.hw.backend,
+                    "gib": self.hw.gib, "layers": list(self.window) if self.state == "up" and self.window else None,
+                    "assigned_layers": list(self._status_window) if self._status_window else None}
 
     def wait(self) -> None:
         self._leave.wait()
@@ -695,8 +726,9 @@ class Node:
             kind = {"nf4": "of free GPU memory", "mlx": "of unified memory"}.get(self.hw.backend, "of RAM")
             raise NodeError(f"{e}. This machine offers {self.hw.gib:.1f} GiB {kind} ({self.hw.name}). "
                             f"This network needs at least "
-                            f"{self.manifest.window_gib(*self.manifest.stages()[0], self.hw.backend):.1f} GiB free. "
-                            f"Close other programs that use that memory and try again.") from None
+                            f"{self.manifest.minimum_window_gib(self.hw.backend):.1f} GiB free. "
+                            f"This is a planning estimate, not measured usage. A smaller slice is selected automatically when available; "
+                            f"check the offered memory limit (--stage-gib) before increasing it.") from None
 
     def _cached_windows(self) -> dict:
         """Bytes already on disk for each window this machine could serve (empty when unknown)."""
@@ -757,6 +789,8 @@ class Node:
         except Exception as e:
             raise NodeError(f"the download failed ({e}); join again to resume") from None
         set_phase("loading")
+        if not quiet:
+            self.log("loading model...")
         # Qwen activations pass float16's range on some prompts (NaN logits), so the MLX block computes in
         # bfloat16 and the hidden state between peers is float32. An explicit COMMONNET_DTYPE wins, then the
         # manifest's per-backend dtype. COMMONNET_MLX_CACHE_MB is left to the environment untouched.
@@ -772,13 +806,12 @@ class Node:
         self.progress.feed(message)
         self.log(message)
 
-    def _serve(self, window) -> None:
-        block = self._make_block(window)
-        if self.lan and self._serve_lan(block):
+    def _serve(self, window, block=None, *, try_direct: bool = True) -> None:
+        block = self._make_block(window) if block is None else block
+        if try_direct and self.direct is not None and self._serve_direct(block):
             return
-        if self.direct is not None and self._serve_direct(block):
-            return
-        server = BlockServer(block, port=self.port, token=self.token, extra_handlers=self.handlers()).start()
+        server = BlockServer(block, port=self.port, token=self.token, extra_handlers=self.handlers(),
+                             on_session_close=self.metrics.record_stage).start()
         with self._lock:
             self._block, self.server = block, server
             self.port = server.port
@@ -791,7 +824,7 @@ class Node:
                 from commonnet.net import client as _nc
                 _nc.register_local_endpoint(self.url)
 
-    # -- direct mode (experimental; see commonnet/direct.py and commonnet/net/DIRECT.md) -------------
+    # -- direct mode (experimental; see commonnet/direct.py and docs/direct-mode.md) -------------
 
     def _start_dht(self) -> None:
         from commonnet.dht import DhtNode, load_bootstrap
@@ -850,6 +883,11 @@ class Node:
         up locally and is invisible to anyone who joins through the gateway.
         """
         listed = mesh_directory.announce(self.gateway, record)
+        if not listed and "speed" in record:
+            # The deployed gateway predates `speed` and refuses any record with a field it does not know, so
+            # no peer that signs `speed` could be listed and new peers found nobody. List a copy without it (same seq, re-signed).
+            fields = {k: v for k, v in record.items() if k not in ("v", "peer", "pub", "sig", "speed")}
+            listed = mesh_directory.announce(self.gateway, self.identity.sign_record(fields))
         if listed and self._listed is not True:
             again = " again" if self._listed is False else ""
             self.log(f"listed on the directory{again}: new peers can find this node")
@@ -857,28 +895,6 @@ class Node:
             self.log(f"could not list this node on the directory at {urlsplit(self.gateway).netloc}; "
                      "it will keep trying, and peers that reach it another way still see it")
         self._listed = listed
-
-    def _serve_lan(self, block) -> bool:
-        """LAN mode: serve over TLS on this machine's LAN address (pinned by fingerprint in the record) and find the other
-        nodes on the LAN by multicast. No tunnel and no dial-back: the LAN address is the address."""
-        from commonnet.net import lan as lan_mod
-        from commonnet.net import secure
-        if self.state_dir is None:
-            raise NodeError("LAN mode needs a state directory for the TLS certificate")
-        address = lan_mod.lan_address(self.lan_address)
-        cert, key, fp = secure.make_peer_cert(self.identity, self.state_dir)
-        ctx = secure.server_ssl_context(cert, key)
-        # Private addresses are accepted here on purpose: this is the LAN, and every chain hop is still token-checked.
-        server = BlockServer(block, "0.0.0.0", self.port, token=self.token, extra_handlers=self.handlers(),
-                             ssl_context=ctx, allow_chain_private=True).start()
-        with self._lock:
-            self._block, self.server = block, server
-            self.port = server.port
-            self.url, self.fp = f"https://{address}:{server.port}", fp
-            self.fpsig = secure.bind_fingerprint(self.identity, fp)
-        self._lan_beacon = lan_mod.LanBeacon(self.table, address, self_record=self.record).start()
-        self.log(f"mode: lan (https://{address}:{server.port}; the other nodes on this network are found by multicast)")
-        return True
 
     def _serve_direct(self, block) -> bool:
         """Serve `block` over TLS on a public address. False means unreachable and the tunnel should be used."""
@@ -893,12 +909,12 @@ class Node:
         want = self.port or (direct_mod.DEFAULT_TCP_PORT if cfg.auto else 0)
         try:
             server = BlockServer(block, host, want, token=self.token, extra_handlers=self.handlers(),
-                                 ssl_context=ctx).start()
+                                 ssl_context=ctx, on_session_close=self.metrics.record_stage).start()
         except OSError:
             if not want or self.port:
                 raise
             server = BlockServer(block, host, 0, token=self.token, extra_handlers=self.handlers(),
-                                 ssl_context=ctx).start()   # the default port is busy: any free one
+                                 ssl_context=ctx, on_session_close=self.metrics.record_stage).start()   # port busy: any free one
         with self._lock:
             self._block, self.server = block, server
             self.port = server.port
@@ -1027,7 +1043,23 @@ class Node:
     def _default_api_backend(self, network):
         import torch
         from commonnet.serve import NetworkBackend
+
+        manifest = network.manifest
+        if self.hw.backend == "cpu" and self.window is not None:
+            # Serving and local chat are separate allocations. The CPU planner
+            # budgets in BF16 units; float32 service halves that offered budget.
+            scale = 2 if self.cpu_dtype == "float32" else 1
+            offered = self.hw.gib * scale
+            serving = self.manifest.window_gib(*self.window, "cpu") * scale
+            chat = 2 * manifest.io_gib.get("cpu", 0) + manifest.fixed_gib
+            if serving + chat > offered:
+                raise RuntimeError(f"CPU contribution is running, but the local chat client needs an estimated "
+                                   f"{chat:.1f} GiB in addition to the serving slice; this exceeds the "
+                                   f"{offered:.1f} GiB budget. Keep contributing with --no-api or allow more memory only if it is available.")
         checkpoint = os.environ.get("COMMONNET_LOCAL_CHECKPOINT")
+        if checkpoint and getattr(network, "_fallback_from", None):
+            raise RuntimeError("COMMONNET_LOCAL_CHECKPOINT prevents a safe model switch to the Bonsai fallback; "
+                               "unset it to let the API load the selected model's tokenizer and client weights")
         if self.hw.backend == "mlx":
             fmt = "mlx4"  # the manifest's client_repo is the 4-bit MLX one
         else:
@@ -1035,7 +1067,7 @@ class Node:
             # packed 512 wide, not 4096). Other peers take the embedding, norm and head from their own checkpoint
             # repo, in fp16 on the CPU.
             fmt = "fp16"
-            repo = self.manifest.repo(self.hw.backend)
+            repo = manifest.repo(self.hw.backend)
             if checkpoint is None and repo:
                 from commonnet import hub
                 checkpoint = hub.Hub(repo).fetch(client=True)
@@ -1104,9 +1136,11 @@ class Node:
 
     def _front_decision(self, setting, front, weight_gib, reused):
         if setting != "auto":
+            front.on_session_close = self.metrics.record_stage
             return front, ("reusing this node's own block" if reused else "loaded separately")
         decision = localfront.decide_auto(self._bench_front(front), self._free_gib() if not (reused or self.hw.backend == 'nf4') else 1e9, weight_gib)
         if decision.enabled:
+            front.on_session_close = self.metrics.record_stage
             return front, decision.reason
         front.shutdown()
         return None, decision.reason
@@ -1128,7 +1162,7 @@ class Node:
                               exchange=lambda table, url, timeout: None, now=self.clock)
         lazy = serve.LazyBackend(network)
         try:
-            server = serve.make_server(lazy, self._api_port)
+            server = serve.make_server(lazy, self._api_port, metrics=self.metrics)
         except OSError as e:
             self._api_error = friendly(f"the chat API could not start on port {self._api_port} ({e.strerror or e})")
             self.log(self._api_error)
@@ -1136,6 +1170,7 @@ class Node:
             return
         with self._lock:
             self._api_server = server
+            self._api_runtime_backend = lazy
         self._spawn(server.serve_forever, "node-api")
         self.log(f"chat API on http://127.0.0.1:{self._api_port}/v1 (loading the client part in the background)")
         self._spawn(lambda: self._load_api_backend(lazy, network), "node-api-load")
@@ -1145,12 +1180,29 @@ class Node:
 
     def _load_api_backend(self, lazy, network) -> None:
         """Load the chat API's model part; on failure keep retrying in the background (downloads resume)."""
-        self._init_local_front(network)
         attempt = 0
+        selected_network = None
+        front_initialized = False
         while True:
             attempt += 1
             try:
-                backend = (self._api_backend or self._default_api_backend)(network)
+                fallback = False
+                if selected_network is None:
+                    if self._api_backend is None:
+                        from commonnet.serve import select_api_network
+                        selected_network, fallback = select_api_network(network, self.hw, gateway=self.gateway)
+                    else:
+                        selected_network = network
+                    if fallback:
+                        self.log(f"chat API using {selected_network.manifest.model.get('name', selected_network.manifest.id)} "
+                                 f"({selected_network.manifest.id}); {network.manifest.id} has no complete peer route")
+                    else:
+                        self._init_local_front(selected_network)
+                        front_initialized = True
+                elif not front_initialized and self._api_backend is not None:
+                    self._init_local_front(selected_network)
+                    front_initialized = True
+                backend = (self._api_backend or self._default_api_backend)(selected_network)
             except (Exception, SystemExit) as e:  # NetworkBackend exits (not raises) when the manifest names no client repo
                 lazy.fail(friendly(f"the chat API could not load its model part ({type(e).__name__}: {e})"))
                 self._api_error = lazy.error
@@ -1164,11 +1216,21 @@ class Node:
                 if self._stop.wait(wait):
                     return
                 continue
+            if self._stop.is_set() or self._api_server is None:
+                close = getattr(backend, "close", None)
+                if close is not None:
+                    close()
+                return
             lazy.set(backend)
             with self._lock:
                 self._api_error = None
                 if self._api is not None:
                     self._api["ready"] = True
+                    fallback_from = getattr(getattr(backend, "network", None), "_fallback_from", None)
+                    if fallback_from:
+                        self._api["model"] = getattr(backend, "model_name", None)
+                        self._api["network"] = backend.network.manifest.id
+                        self._api["fallback_from"] = fallback_from
             self.log("chat API ready")
             break
         self.write_status()
@@ -1176,10 +1238,16 @@ class Node:
     def _teardown_api(self) -> None:
         with self._lock:
             server, self._api_server = self._api_server, None
+            backend, self._api_runtime_backend = self._api_runtime_backend, None
         if server is not None:
             try:
                 server.shutdown()
                 server.server_close()
+            except Exception:
+                pass
+        if backend is not None:
+            try:
+                backend.close()
             except Exception:
                 pass
 
@@ -1202,16 +1270,26 @@ class Node:
             self._tunnel_proc, self.url = proc, url
             from commonnet.net import client as _nc
             _nc.register_local_endpoint(url)
-        deadline = time.monotonic() + TUNNEL_WAIT_SECONDS
+        started = time.monotonic()
+        deadline = started + TUNNEL_WAIT_SECONDS
+        next_note = started + 30.0
         from commonnet.net import tunnel as tunnel_mod
         while time.monotonic() < deadline and not self._stop.is_set():
             if tunnel_mod._probe(url, self.token):
                 return
+            if time.monotonic() >= next_note:   # a silent wait of up to 3 minutes looked like a hang
+                self.log(f"still waiting for the tunnel to answer ({time.monotonic() - started:.0f}s of up to "
+                         f"{TUNNEL_WAIT_SECONDS:.0f}s)...")
+                next_note += 30.0
             self._stop.wait(3.0)
-        self.log("the tunnel is not reachable yet (slow DNS here?); publishing it anyway")
+        self.log("the tunnel is not reachable yet, so other machines may not reach this node; publishing it anyway. "
+                 "If this keeps happening, this network may block cloudflared (outbound port 7844, TCP and UDP): "
+                 "try another network")
 
     def _close_tunnel(self) -> None:
         proc, self._tunnel_proc = self._tunnel_proc, None
+        with self._lock:
+            self.url = None
         if proc is not None:
             try:
                 proc.terminate()
@@ -1223,32 +1301,144 @@ class Node:
                     pass
 
     def _check_tunnel(self) -> None:
-        if not self.use_tunnel or self._tunnel_proc is None or self.state != "up":
+        if not self.use_tunnel or self.server is None or self.state != "up":
+            return
+        if self.direct is not None and self.decision is not None and self.decision.direct:
+            return
+        now = time.monotonic()
+        if self._tunnel_proc is None:
+            if now < self._tunnel_retry_at:
+                return
+            self.log("network tunnel is not running; reopening it")
+            try:
+                self._start_tunnel()
+            except Exception:
+                self._tunnel_retry_at = time.monotonic() + TUNNEL_RETRY_SECONDS
+                raise
+            self._tunnel_retry_at = 0.0
+            self._tunnel_bad_since = None
             return
         from commonnet.net import tunnel as tunnel_mod
         if tunnel_mod._probe(self.url, self.token):
             self._tunnel_bad_since = None
             return
-        now = time.monotonic()
         self._tunnel_bad_since = self._tunnel_bad_since or now
         if now - self._tunnel_bad_since >= TUNNEL_GRACE_SECONDS:
             self.log("the tunnel stayed unreachable; replacing it")
             self._close_tunnel()
-            self._start_tunnel()
-            self._tunnel_bad_since = None
+            try:
+                self._start_tunnel()
+            except Exception:
+                self._tunnel_retry_at = time.monotonic() + TUNNEL_RETRY_SECONDS
+                raise
+            else:
+                self._tunnel_bad_since = None
+                self._tunnel_retry_at = 0.0
+
+    def _after_resume(self) -> None:
+        """Refresh peer discovery and restore connectivity after the OS suspended this process."""
+        self.log("laptop resumed; reconnecting to the network")
+        if self._gossiper is not None:
+            # Peers that failed just before sleep should get another chance now.
+            self._gossiper.failures.clear()
+        self._learn_directory()
+        self._learn()
+        if self.dht is not None:
+            try:
+                self.dht.bootstrap()
+                self._merge_dht()
+            except Exception as e:
+                self.log(f"DHT refresh after resume failed ({type(e).__name__})")
+
+        if self.direct is not None:
+            self._reopen_direct_endpoint()
+            return
+
+        # A quick tunnel can keep its process but lose its connection while the
+        # laptop sleeps. Probe it now instead of waiting for the normal 10-minute
+        # failure grace period. The server/model stay loaded; only the tunnel is
+        # replaced when it no longer answers.
+        if self.use_tunnel and self.server is not None:
+            from commonnet.net import tunnel as tunnel_mod
+            if self._tunnel_proc is not None and tunnel_mod._probe(self.url, self.token):
+                self._tunnel_bad_since = None
+            else:
+                self.log("network tunnel did not survive sleep; reopening it")
+                self._close_tunnel()
+                self._tunnel_bad_since = None
+                try:
+                    self._start_tunnel()
+                except Exception:
+                    self._tunnel_retry_at = time.monotonic() + TUNNEL_RETRY_SECONDS
+                    raise
+                self._tunnel_retry_at = 0.0
+
+    def _reopen_direct_endpoint(self) -> None:
+        """Re-evaluate a direct address after sleep, retaining the loaded model block."""
+        with self._lock:
+            server, block, window = self.server, self._block, self.window
+            self.server = None
+            self.url = None
+            self.fp = self.fpsig = None
+        if server is not None:
+            server.stop()
+        self._stop_direct()  # release any old router mapping and replace the stale DHT socket
+        self.decision = None
+        self._gw_check = None
+        self._verified_by = ""
+        self._direct_failures = 0
+        if block is None or window is None:
+            raise NodeError("cannot reconnect after sleep because this node has no loaded layer block")
+        try:
+            self._start_dht()
+        except Exception as e:
+            if not (self.direct.tunnel_fallback and self.use_tunnel):
+                raise
+            self.log(f"direct network refresh failed ({type(e).__name__}); reconnecting through a tunnel")
+            self._serve(window, block, try_direct=False)
+            return
+        self._serve(window, block)
 
     # -- keeping the record fresh and rebalancing ----------------------------------------------
 
+    def _log_plan_readiness(self):
+        if not self.manifest.model.get("planned_nodes") or self.state != "up":
+            return
+        try:
+            placement.best_route(self.manifest, self.table.live())
+            ready = True
+        except placement.NoRoute:
+            ready = False
+        if ready == self._route_was_ready:
+            return
+        self._route_was_ready = ready
+        if ready:
+            self.log("network route ready")
+        else:
+            missing = [f"{a}-{b}" for (a, b), count in zip(
+                self.manifest.stages(), placement.coverage(self.manifest, self.table.live())) if not count]
+            need = "layers " + ", ".join(missing) if missing else "a complete route"
+            self.log("warning: contributing, waiting for more peers to cover " + need
+                     + f". Join other machines with --{self.manifest.model['planned_nodes']}.")
+
     def _maintain(self) -> None:
         last_move_check = last_tunnel_check = time.monotonic()
+        last_wall = time.time()
+        last_mono = time.monotonic()
         while not self._stop.wait(self.resign_s):
             try:
+                wall, mono = time.time(), time.monotonic()
+                elapsed = max(wall - last_wall, mono - last_mono)
+                last_wall, last_mono = wall, mono
+                if elapsed >= RESUME_GAP_SECONDS:
+                    self._after_resume()
                 self._announce(self.publish())
                 now = time.monotonic()
                 if self.gateway:
                     self.table.merge_many(mesh_directory.fetch(self.gateway, self.manifest.id, now=self.clock()))
                 if self.direct is not None:
                     self._merge_dht()
+                self._log_plan_readiness()
                 if now - last_tunnel_check >= TUNNEL_CHECK_SECONDS:
                     last_tunnel_check = now
                     self._check_tunnel()
@@ -1328,17 +1518,22 @@ def check_backend_supported(manifest: Manifest, hardware: Hardware) -> None:
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="commonnet.node", description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--network", metavar="MODEL|URL|FILE", help=f"model name (qwen3-8b, bonsai-8b, bonsai-27b, bonsai-2-9b, bonsai-2-27b), a seed peer URL, or manifest file (or set {NETWORK_ENV})")
+    from commonnet.presets import add_node_count_flags
+    add_node_count_flags(p)
+    p.add_argument("--network", metavar="MODEL|URL|FILE", help=f"model name ({', '.join(NETWORK_MODELS)}), a seed peer URL, or manifest file (or set {NETWORK_ENV})")
     p.add_argument("--seed", action="append", default=[], metavar="URL", help="another peer to learn from (repeatable)")
     p.add_argument("--port", type=int, default=0, help="port for the block server (default: any free port; loopback only, "
                                                        "or with --direct the public TCP port, listening on all interfaces over TLS)")
     p.add_argument("--backend", choices=["mlx", "nf4", "cpu"], help="override the detected backend")
-    p.add_argument("--stage-gib", type=float, help="memory to offer, in GiB (default: detected)")
+    p.add_argument("--stage-gib", "--memory-gib", type=float, help="memory to offer, in GiB (default: detected)")
+    p.add_argument("--cpu-threads", type=int, help="CPU compute thread budget")
+    p.add_argument("--compute-percent", type=float, help="Serving inference duty cycle, 1-100 percent")
+    p.add_argument("--bandwidth-mbps", type=float, help="Aggregate downloads and peer payload megabits/sec")
     p.add_argument("--layers", metavar="A-B", help="serve exactly this window of layers (for example 27-36) instead of the one the network picks; it must start and end on a stage boundary")
-    p.add_argument("--local-front", metavar="N|auto|on", default=None,
+    p.add_argument("--local-front", metavar="N|auto|on|off", default=None,
                    help=f"also hold the first N layers (a stage boundary; on = the first stage) and run them in the chat client, so the "
-                        f"prompt never leaves this machine and the first network hop is gone; auto = only if this machine is fast "
-                        f"and has the memory. Default auto (or set {localfront.ENV}; 0 turns it off)")
+                        f"prompt stays local and the first network hop is removed when enabled; auto = only if this machine is fast "
+                        f"and has the memory. Default auto; use off to disable (or set {localfront.ENV})")
     p.add_argument("--identity-dir", type=Path, help="where this peer's key lives (default: ~/.common-network/net/<network>)")
     p.add_argument("--stub", action="store_true", help="serve an identity block with no weights (tests)")
     p.add_argument("--no-tunnel", action="store_true", help="do not open a tunnel; publish --advertise or the loopback URL")
@@ -1360,9 +1555,6 @@ def build_parser() -> argparse.ArgumentParser:
     d.add_argument("--external-port", type=int, metavar="N", help="the TCP port the internet uses to reach --port (default: the same)")
     d.add_argument("--dht-port", type=int, default=0, metavar="N", help="UDP port for the DHT (default: any; forward it so others can reach you)")
     d.add_argument("--no-tunnel-fallback", action="store_true", help="with --direct: refuse to start rather than use a tunnel when unreachable")
-    d.add_argument("--lan", action="store_true", help="LAN mode: serve on this machine's LAN address over TLS and find the other nodes on the "
-                   "same network by multicast. No tunnel, no seed, no port forward. Off by default")
-    d.add_argument("--lan-ip", metavar="IP", help="with --lan: the LAN address to serve on (default: the one the default route uses)")
     d.add_argument("--auto-direct", action="store_true", help="what plain `common join` passes: try a direct connection "
                    "(default ports TCP 7471 / UDP 7472, a free port if busy), verified by the gateway and the DHT, and use the "
                    "tunnel when that is not possible. Ignored with --direct or --no-tunnel")
@@ -1399,7 +1591,15 @@ def direct_config(args):
 
 
 def main(argv=None) -> int:
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    from commonnet import resources
+    try:
+        resources.configure(args)
+    except ValueError as e:
+        parser.error(str(e))
+    if args.nodes is not None and args.network is not None:
+        parser.error("--nodes/--1 through --7 selects a model; use it without --network")
     previous = os.environ.get("COMMONNET_RTC")
     if args.no_rtc:
         os.environ["COMMONNET_RTC"] = "0"
@@ -1421,7 +1621,12 @@ def _main(args) -> int:
     status.write(blank_status("starting"))
     try:
         direct = direct_config(args)
-        manifest, seeds = resolve_network(args.network, args.seed)
+        from commonnet.presets import model_for_nodes, placement_manifest
+        selected = model_for_nodes(args.nodes) if args.nodes is not None else args.network
+        manifest, seeds = resolve_network(selected, args.seed)
+        if args.nodes is not None:
+            manifest = placement_manifest(manifest, args.nodes)
+            print(f"node preset {args.nodes}: {manifest.model['name']}; finding online layers and filling gaps", flush=True)
         status.write(blank_status("starting", network=manifest.id, model=manifest.model.get("name", manifest.id)))
         if args.stub:
             hardware = Hardware("stub", args.stage_gib or STUB_GIB, "stub")
@@ -1440,7 +1645,10 @@ def _main(args) -> int:
             if not m:
                 raise NodeError(f"--layers wants a window like 27-36, got {args.layers!r}")
             fixed_window = (int(m.group(1)), int(m.group(2)))
-        local_front = localfront.setting_from(args.local_front)
+        if args.local_front is None and localfront.ENV not in os.environ:
+            local_front = "auto"
+        else:
+            local_front = localfront.setting_from(args.local_front)
         directory = args.identity_dir or HOME / "net" / re.sub(r"[^A-Za-z0-9._-]", "_", manifest.id)
         identity = Identity.load_or_create(Path(directory) / "identity.key")
     except (NodeError, RecordError, ManifestError, localfront.FrontConfigError) as e:
@@ -1450,7 +1658,6 @@ def _main(args) -> int:
     # The rendezvous directory: COMMONNET_GATEWAY, else the production gateway. Stub (test) nodes use none unless named.
     gateway = mesh_directory.gateway_url(default=None if args.stub else mesh_directory.DEFAULT_GATEWAY)
     node = Node(manifest, seeds, identity, hardware, port=args.port, stub=args.stub, tunnel=not args.no_tunnel,
-                lan=args.lan, lan_address=args.lan_ip,
                 advertise=args.advertise, status=status, api_port=args.api, no_draft=args.no_draft, fixed_window=fixed_window,
                 direct=direct, state_dir=directory, gateway=gateway, local_front=local_front)
 

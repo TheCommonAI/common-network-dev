@@ -1,0 +1,4 @@
+#!/bin/sh
+set -eu
+checkout_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+exec python3 "$checkout_dir/common/common.py" --no-update "$@"

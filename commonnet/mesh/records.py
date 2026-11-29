@@ -27,7 +27,7 @@ MAX_URL_CHARS = 512
 SIGNED_FIELDS = ("v", "network", "peer", "pub", "url", "token", "window", "backend", "state", "gib", "seq", "ts")
 # Optional fields of a directly reachable peer (https://IP:PORT): `fp` is the sha256 of its TLS certificate and
 # `fpsig` the identity's signature binding it (commonnet.net.secure). canonical() already signs every key but
-# `sig`, so they are covered by the record signature; a peer that does not know them ignores them (see DIRECT.md).
+# `sig`, so they are covered by the record signature; a peer that does not know them ignores them (see docs/direct-mode.md).
 # `dht` is the UDP port of the peer's DHT node (a directly reachable peer only; the host is the one in `url`).
 # `speed` is the rough compute the peer measured at join (GFLOP/s); absent or 0 means not measured.
 OPTIONAL_FIELDS = ("fp", "fpsig", "dht", "speed")
@@ -121,6 +121,13 @@ class Identity:
             record["speed"] = round(float(fields["speed"]), 2)
         check_shape(record)
         record["sig"] = _b64e(self._key.sign(canonical(record)))
+        return record
+
+    def sign_dashboard(self, fields: dict) -> dict:
+        """Sign text-free telemetry under a separate domain from peer-discovery records."""
+        from commonnet.metrics import BIND
+        record = {**fields, "peer": self.peer, "pub": self.pub_b64}
+        record["sig"] = _b64e(self._key.sign(BIND + canonical(record)))
         return record
 
 

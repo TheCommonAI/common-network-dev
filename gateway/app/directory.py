@@ -37,7 +37,7 @@ CHECK_PER_MIN = 10
 CHECK_TIMEOUT = 3.0
 STATES = ("loading", "up", "leaving")
 SIGNED = ("v", "network", "peer", "pub", "url", "token", "window", "backend", "state", "gib", "seq", "ts")
-OPTIONAL = ("fp", "fpsig", "dht")
+OPTIONAL = ("fp", "fpsig", "dht", "speed")   # speed: measured GFLOP/s; unknown fields must not be refused
 BIND = b"commonnet-tls-cert-v1\n"
 
 router = APIRouter()
@@ -118,6 +118,9 @@ def verify(rec) -> str | None:
             return "malformed"
         if "dht" in rec and (type(rec["dht"]) is not int or not 1 <= rec["dht"] <= 65535):
             return "bad dht"
+        if "speed" in rec and (isinstance(rec["speed"], bool) or not isinstance(rec["speed"], (int, float))
+                               or not 0 <= rec["speed"] < float("inf")):
+            return "bad speed"
         pub = _b64d(rec["pub"])
         if len(pub) != 32 or hashlib.sha256(pub).hexdigest()[:32] != rec["peer"]:
             return "peer does not match key"
@@ -180,6 +183,8 @@ async def announce(request: Request):
             if sum(1 for v in _records.values() if v["src"] == ip) >= MAX_PER_SOURCE:
                 return JSONResponse({"error": "too many peers from one address"}, status_code=429)
         _records[key] = {"rec": rec, "at": now, "src": ip}
+    from .dashboard import remember_directory
+    remember_directory(rec, now)
     return {"ok": True}
 
 

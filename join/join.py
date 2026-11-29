@@ -1,51 +1,38 @@
 #!/usr/bin/env python3
-"""Join the Common Network as a node operator.
+"""Join the Common Network as a peer.
 
-The Common Network Alpha (v0.2.0-dev).
+The Common Network (v0.5.1 Beta).
 
 Copyright (C) 2026 Common AI Inc. Licensed under AGPL-3.0; see LICENSE at
 https://github.com/TheCommonAI/common-network. This program comes with
 ABSOLUTELY NO WARRANTY.
 
-Runs a local model as a contributing node: fetches llama.cpp, fetches the
-weights, opens a Cloudflare quick tunnel to it, registers the node with the
-shared gateway, and keeps running until you press Ctrl+C (at which point it
-deregisters cleanly). No account or signup needed for the tunnel.
-
-Requires: Python 3.8+, cloudflared
-(https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/).
-Nothing else -- this script fetches its own model runtime (see runtime.py) and
-its own weights. It used to require Ollama to be installed and running first,
-which made donating a machine into installing a second product: a ~1GB
-installer, a daemon with its own updater, and a private model store.
+Serves a slice of the shared model's layers on this machine. First run sets
+up a private Python environment, picks the layers the network needs most that
+fit your memory, downloads only those layers, and starts serving. This internal
+launcher stays in the foreground; the `common join` CLI installs it as a background
+service. Ctrl+C leaves a foreground session cleanly. `common ask` talks to this
+node's local API at http://127.0.0.1:11440/v1.
 
 Usage:
-    python3 join.py
-    python3 join.py --permanent   # run as a background service
-    python3 join.py --remove-permanent                   # undo the above
+    python3 join.py                      # serve a slice in this terminal
+    python3 join.py --check              # can this machine join? installs nothing
+    python3 join.py --model bonsai-8b    # a different layer-network model
+    python3 join.py --foreground         # serve only while this terminal stays open
+    python3 join.py --permanent          # install as a background service
+    python3 join.py --remove-permanent   # undo the above
 
-Joining is permissionless -- no shared password needed, anyone can
-contribute a node (see README "Scope"). The gateway hands back a
-per-node token on registration, used only to deregister that node later;
-it's held in memory for the life of this process, never typed by you.
-
-Joins the default shared Common Network gateway unless --gateway overrides
-it. It checks GitHub for a newer version of itself on startup, and again
-every 30 minutes while running — if one is found it deregisters, stops
-the tunnel, updates, and restarts cleanly (pass --no-update to disable
-both checks).
-
---permanent installs this as a real background service (LaunchAgent on
-macOS, systemd --user on Linux, a Scheduled Task on Windows) that starts
-at login and restarts automatically if it crashes — for servers or
-computers you don't want to babysit with an open terminal. Everything
-else has a sensible default — see --help.
+Joining is permissionless -- no account. Other peers reach this node through
+a Cloudflare quick tunnel (cloudflared) unless a direct path is available.
+The script checks GitHub for a newer version of itself on startup and every
+30 minutes while running (pass --no-update to skip).
 """
 from __future__ import annotations
 
 import argparse
 import atexit
 import importlib
+import inspect
 import importlib.util
 import json
 import os
@@ -53,7 +40,9 @@ import platform
 import plistlib
 import re
 import secrets
-import shlex
+import math
+import tempfile
+import xml.etree.ElementTree as ET
 import shutil
 import signal
 import socket
@@ -133,8 +122,8 @@ TUNNEL_RATE_LIMITED_PATTERN = re.compile(r"\b1015\b|\b429\b|too many requests", 
 # join (or run) a different network entirely.
 DEFAULT_GATEWAY = "https://gateway-production-b820.up.railway.app"
 
-VERSION = "0.4.0"
-RELEASE = "The Common Network Alpha"
+VERSION = "0.5.1"
+RELEASE = "The Common Network"
 REPO = "TheCommonAI/common-network"
 UPDATE_URL = f"https://raw.githubusercontent.com/{REPO}/main/join/join.py"
 
@@ -528,7 +517,7 @@ UPDATE_CHECK_INTERVAL_SECONDS = 1800  # re-check every 30 min while a node sits 
 def fetch_update() -> bytes | None:
     """Return the latest join.py source from GitHub if it differs from the local copy, else None."""
     try:
-        with urllib.request.urlopen(UPDATE_URL, timeout=5) as resp:
+        with urllib.request.urlopen(UPDATE_URL + f"?common_update={time.time_ns()}", timeout=5) as resp:
             remote = resp.read()
     except urllib.error.HTTPError as e:
         # See the matching note in common/common.py. Offline is normal and
@@ -584,7 +573,7 @@ def refresh_siblings() -> bool:
     current = True
     for name in SIBLING_MODULES:
         try:
-            with urllib.request.urlopen(SIBLING_UPDATE_URL.format(name), timeout=5) as resp:
+            with urllib.request.urlopen(SIBLING_UPDATE_URL.format(name) + f"?common_update={time.time_ns()}", timeout=5) as resp:
                 remote = resp.read()
             if not remote.strip():
                 current = False
@@ -1007,7 +996,7 @@ def print_catalogue(gateway: str, hw: dict) -> None:
         # from RAM and GPU alone, so an entry this tool cannot install at all
         # (an `api:` or `graph:` source, which resolve_model rejects outright)
         # displayed as "runnable" whenever its min_ram_gb was low -- and the
-        # old api:cgla-legal entry declared 0GB, so it showed as the ONE
+        # an old retired `api:` entry declared 0GB, so it showed as the ONE
         # runnable option on a machine where nothing else fit. Advertising a
         # model and then refusing to install it is worse than not listing it.
         provisionable = is_installable(m["source"])
@@ -1498,14 +1487,27 @@ def _direct_flags(args: argparse.Namespace) -> list[str]:
     return flags
 
 
+def _resource_flags(args: argparse.Namespace) -> list[str]:
+    return [f"--{name.replace('_', '-')}={getattr(args, name)}"
+            for name in ("cpu_threads", "compute_percent", "bandwidth_mbps")
+            if getattr(args, name, None) is not None]
+
+
 def _service_argv(args: argparse.Namespace) -> list[str]:
     if getattr(args, "network", None) is not None:
         # A layer-network service: the spec goes last, as --network=SPEC, so it can never swallow another flag.
-        argv = [sys.executable, os.path.abspath(__file__)]
+        argv = [sys.executable, os.path.abspath(__file__), "--foreground"]
+        if getattr(args, "nodes", None) is not None:
+            argv += [f"--nodes={args.nodes}"]
         if args.no_update:
             argv += ["--no-update"]
+        if getattr(args, "no_api", False):
+            argv += ["--no-api"]
+        argv += _resource_flags(args)
         if getattr(args, "api", None) is not None:
             argv += [f"--api={args.api}"]
+        if getattr(args, "no_controls", False):
+            argv += ["--no-controls"]
         if getattr(args, "no_draft", False):
             argv += ["--no-draft"]
         if getattr(args, "layers", None):
@@ -1518,7 +1520,12 @@ def _service_argv(args: argparse.Namespace) -> list[str]:
             argv.append("--no-direct")
         elif getattr(args, "direct", False):
             argv += _direct_flags(args)
-        return argv + ([f"--network={args.network}"] if args.network else ["--network"])
+        if getattr(args, "nodes", None) is not None:
+            return argv
+        network = args.network
+        if network and Path(network).is_file():
+            network = str(Path(network).resolve())
+        return argv + ([f"--network={network}"] if network else ["--network"])
     argv = [
         sys.executable, os.path.abspath(__file__),
         "--legacy",  # recorded, so a service never changes mode when the default does
@@ -1548,8 +1555,8 @@ def _macos_plist_path() -> Path:
     return d / f"{LAUNCHD_LABEL}.plist"
 
 
-def install_macos_service(argv: list[str]) -> None:
-    plist_path = _macos_plist_path()
+def install_macos_service(argv: list[str], *, label: str = LAUNCHD_LABEL) -> None:
+    plist_path = _macos_plist_path() if label == LAUNCHD_LABEL else _macos_plist_path().with_name(label + ".plist")
     log_path = Path.home() / ".common-network" / "join.log"
     log_path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -1560,18 +1567,30 @@ def install_macos_service(argv: list[str]) -> None:
     # absolute path, which is one of the reasons it moved there.
     with open(plist_path, "wb") as f:
         plistlib.dump({
-            "Label": LAUNCHD_LABEL,
+            "Label": label,
             "ProgramArguments": argv,
             "EnvironmentVariables": {"PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin")},
             "RunAtLoad": True,
             "KeepAlive": True,
+            "ThrottleInterval": 5,
             "StandardOutPath": str(log_path),
             "StandardErrorPath": str(log_path),
         }, f)
 
     uid = os.getuid()
-    subprocess.run(["launchctl", "bootout", f"gui/{uid}/{LAUNCHD_LABEL}"], capture_output=True)
-    subprocess.run(["launchctl", "bootstrap", f"gui/{uid}", str(plist_path)], check=True)
+    subprocess.run(["launchctl", "bootout", f"gui/{uid}/{label}"], capture_output=True)
+    # bootout can return before launchd has finished removing the old job.
+    # Retry bootstrap during that short teardown window and retain its actual diagnostic.
+    command = ["launchctl", "bootstrap", f"gui/{uid}", str(plist_path)]
+    for attempt in range(10):
+        try:
+            subprocess.run(command, check=True, capture_output=True, text=True)
+            break
+        except subprocess.CalledProcessError as error:
+            if attempt == 9:
+                detail = (error.stderr or error.stdout or str(error)).strip()
+                raise RuntimeError(f"Could not start Common's background service: {detail}") from error
+            time.sleep(0.5)
     print(f"{GLYPH_DONE} {blue('installed as a background service (LaunchAgent)', bold=True)} — starts at login, restarts if it crashes.")
     print(comment(f"logs: {log_path}"))
     print(comment(f"to stop: python3 {os.path.abspath(__file__)} --remove-permanent --no-update"))
@@ -1592,16 +1611,25 @@ def _systemd_unit_path() -> Path:
     return d / SYSTEMD_UNIT
 
 
+def _systemd_quote(value: str, *, command: bool = False) -> str:
+    # systemd has its own quoting and expands percent specifiers and (in ExecStart) dollars.
+    value = value.replace("%", "%%")
+    if command:
+        value = value.replace("$", "$$")
+    return '"' + value.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n").replace("\r", "\\r") + '"'
+
+
 def install_linux_service(argv: list[str]) -> None:
     unit_path = _systemd_unit_path()
-    exec_start = " ".join(shlex.quote(a) for a in argv)
+    exec_start = " ".join(_systemd_quote(a, command=True) for a in argv)
     path_env = os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin")
     unit_path.write_text(f"""[Unit]
 Description=Common Network node
 After=network-online.target
+StartLimitIntervalSec=0
 
 [Service]
-Environment=PATH={path_env}
+Environment={_systemd_quote("PATH=" + path_env)}
 ExecStart={exec_start}
 Restart=always
 RestartSec=5
@@ -1628,23 +1656,110 @@ def remove_linux_service() -> None:
     print(f"{GLYPH_DONE} removed the background service.")
 
 
-def install_windows_service(argv: list[str]) -> None:
+# Task Scheduler owns this wrapper. A kill-on-close job keeps every descendant (join,
+# runtime and tunnel) tied to it, so /end or task replacement cannot leave an orphan node.
+_WINDOWS_JOB_GUARD = r"""
+import os
+if os.name == 'nt':
+    import ctypes as c
+    from ctypes import wintypes as w
+    class Basic(c.Structure):
+        _fields_ = [('process_time', c.c_int64), ('job_time', c.c_int64), ('flags', w.DWORD),
+                    ('min_working_set', c.c_size_t), ('max_working_set', c.c_size_t),
+                    ('active_process_limit', w.DWORD), ('affinity', c.c_size_t),
+                    ('priority', w.DWORD), ('scheduling', w.DWORD)]
+    class IO(c.Structure):
+        _fields_ = [(name, c.c_uint64) for name in ('read_ops','write_ops','other_ops','read_bytes','write_bytes','other_bytes')]
+    class Extended(c.Structure):
+        _fields_ = [('basic', Basic), ('io', IO), ('process_memory', c.c_size_t),
+                    ('job_memory', c.c_size_t), ('peak_process_memory', c.c_size_t), ('peak_job_memory', c.c_size_t)]
+    kernel = c.WinDLL('kernel32', use_last_error=True)
+    kernel.CreateJobObjectW.argtypes = [c.c_void_p, w.LPCWSTR]
+    kernel.CreateJobObjectW.restype = w.HANDLE
+    kernel.SetInformationJobObject.argtypes = [w.HANDLE, c.c_int, c.c_void_p, w.DWORD]
+    kernel.SetInformationJobObject.restype = w.BOOL
+    kernel.AssignProcessToJobObject.argtypes = [w.HANDLE, w.HANDLE]
+    kernel.AssignProcessToJobObject.restype = w.BOOL
+    kernel.GetCurrentProcess.restype = w.HANDLE
+    common_job = kernel.CreateJobObjectW(None, None)
+    limits = Extended()
+    limits.basic.flags = 0x2000
+    if not common_job or not kernel.SetInformationJobObject(common_job, 9, c.byref(limits), c.sizeof(limits)) or not kernel.AssignProcessToJobObject(common_job, kernel.GetCurrentProcess()):
+        raise c.WinError(c.get_last_error())
+"""
+
+
+def _hidden_windows_console():
+    # Descendants inherit the private, hidden console during setup and serving.
+    startup = subprocess.STARTUPINFO()
+    startup.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+    startup.wShowWindow = subprocess.SW_HIDE
+    return dict(startupinfo=startup, creationflags=subprocess.CREATE_NEW_CONSOLE)
+
+
+def _windows_pythonw(python: str) -> str:
+    import ntpath
+    return ntpath.join(ntpath.dirname(python), "pythonw.exe")
+
+
+def _windows_task_xml(argv: list[str], log_path: Path, user: str) -> bytes:
+    ns = "http://schemas.microsoft.com/windows/2004/02/mit/task"
+    ET.register_namespace("", ns)
+    def add(parent, name, text=None, **attrs):
+        element = ET.SubElement(parent, f"{{{ns}}}{name}", attrs)
+        element.text = text
+        return element
+    task = ET.Element(f"{{{ns}}}Task", version="1.2")
+    triggers = add(task, "Triggers")
+    trigger = add(triggers, "LogonTrigger")
+    add(trigger, "Enabled", "true")
+    add(trigger, "UserId", user)
+    principals = add(task, "Principals")
+    principal = add(principals, "Principal", id="Contributor")
+    add(principal, "UserId", user)
+    add(principal, "LogonType", "InteractiveToken")
+    add(principal, "RunLevel", "LeastPrivilege")
+    settings = add(task, "Settings")
+    for name, value in (("MultipleInstancesPolicy", "IgnoreNew"),
+                        ("DisallowStartIfOnBatteries", "false"), ("StopIfGoingOnBatteries", "false"),
+                        ("StartWhenAvailable", "true"), ("ExecutionTimeLimit", "PT0S")):
+        add(settings, name, value)
+    restart = add(settings, "RestartOnFailure")
+    add(restart, "Interval", "PT1M")
+    add(restart, "Count", "999")
+    actions = add(task, "Actions", Context="Contributor")
+    action = add(actions, "Exec")
+    # No cmd.exe: paths, model URLs and metacharacters stay literal arguments. The wrapper preserves
+    # the node's exit code for Task Scheduler and sends both streams to a persistent log.
+    wrapper = (
+        _WINDOWS_JOB_GUARD + "\nimport subprocess, sys\n" + inspect.getsource(_hidden_windows_console) + "\n"
+        + f"with open({str(log_path)!r}, 'ab', buffering=0) as log:\n"
+        f"    sys.exit(subprocess.call({argv!r}, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, "
+        "**(_hidden_windows_console() if os.name == 'nt' else {})))\n"
+    )
+    add(action, "Command", _windows_pythonw(argv[0]))
+    add(action, "Arguments", subprocess.list2cmdline(["-c", wrapper]))
+    return ET.tostring(task, encoding="utf-16", xml_declaration=True)
+
+
+def install_windows_service(argv: list[str], *, name: str = SCHTASKS_NAME) -> None:
+    if os.name == "nt" and not Path(_windows_pythonw(argv[0])).is_file():
+        die("Could not find pythonw.exe beside Python. Install a Windows Python distribution that includes pythonw.exe.")
     log_path = Path.home() / ".common-network" / "join.log"
     log_path.parent.mkdir(parents=True, exist_ok=True)
-    cmd_str = " ".join(f'"{a}"' if " " in a else a for a in argv)
-    cmd_str = f'cmd /c "{cmd_str} >> "{log_path}" 2>&1"'
-    result = subprocess.run([
-        "schtasks", "/create", "/f", "/sc", "onlogon", "/rl", "highest",
-        "/tn", SCHTASKS_NAME, "/tr", cmd_str,
-    ], capture_output=True, text=True)
+    user = subprocess.run(["whoami"], capture_output=True, text=True, check=True).stdout.strip()
+    with tempfile.TemporaryDirectory(prefix="common-task-") as tmp:
+        task_path = Path(tmp) / "join.xml"
+        task_path.write_bytes(_windows_task_xml(argv, log_path, user))
+        # Replacing a task definition does not stop its old process.
+        subprocess.run(["schtasks", "/end", "/tn", name], capture_output=True)
+        result = subprocess.run(["schtasks", "/create", "/f", "/tn", name,
+                                 "/xml", str(task_path)], capture_output=True, text=True)
     if result.returncode != 0:
-        if "Access is denied" in result.stderr or "access" in result.stderr.lower():
-            die("creating the scheduled task requires an elevated (admin) PowerShell.")
         die(f"schtasks failed: {result.stderr.strip()}")
-    subprocess.run(["schtasks", "/run", "/tn", SCHTASKS_NAME], check=True)
-    print(f"{GLYPH_DONE} {blue('installed as a scheduled task', bold=True)} — starts at login.")
+    subprocess.run(["schtasks", "/run", "/tn", name], check=True)
+    print(f"{GLYPH_DONE} {blue('installed as a scheduled task', bold=True)} — starts at login, retries crashes every minute (up to 999 retries).")
     print(comment(f"logs: {log_path}"))
-    print(comment("Windows Task Scheduler doesn't auto-restart on crash like launchd/systemd do."))
     print(comment(f"to stop: python3 {os.path.abspath(__file__)} --remove-permanent --no-update"))
 
 
@@ -1652,6 +1767,69 @@ def remove_windows_service() -> None:
     subprocess.run(["schtasks", "/end", "/tn", SCHTASKS_NAME], capture_output=True)
     subprocess.run(["schtasks", "/delete", "/f", "/tn", SCHTASKS_NAME], capture_output=True)
     print(f"{GLYPH_DONE} removed the scheduled task.")
+
+
+CONTROLS_LABEL = "network.common.controls"
+CONTROLS_TASK = "CommonNetworkControls"
+
+
+def service_config_path() -> Path:
+    return Path.home() / ".common-network" / "service.json"
+
+
+def _controls_command() -> list[str]:
+    layers = _load_layers()
+    if layers is None:
+        raise RuntimeError("layers.py is missing; run the installer again")
+    source = layers.ensure_source()
+    python = layers.ensure_runtime(layers.platform_kind(), source=source)
+    native_mac = (platform.system() == "Darwin" and
+                  tuple(int(part) for part in platform.mac_ver()[0].split('.')[:2] if part) >= (14, 0))
+    if not native_mac:
+        module = "AppKit" if platform.system() == "Darwin" else "pystray, PIL"
+        check = subprocess.run([str(python), "-c", "import " + module], capture_output=True)
+        if check.returncode:
+            packages = (["pyobjc-framework-Cocoa>=10"] if platform.system() == "Darwin"
+                        else ["pystray>=0.19", "Pillow>=10"])
+            subprocess.run([str(python), "-m", "pip", "install", *packages], check=True)
+    return [str(python), "-c", layers._source_prefix(source, python)
+            + "import runpy; runpy.run_module('commonnet.controls', run_name='__main__', alter_sys=True)",
+            "--config", str(service_config_path())]
+
+
+def install_controls() -> None:
+    system = platform.system()
+    if system == "Linux" and not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
+        print(comment("No desktop session: tray controls skipped; use the resource flags on this server."))
+        return
+    # Applying sliders replaces the node service, but must not kill the panel's own in-flight Apply.
+    mac_path = Path.home() / "Library" / "LaunchAgents" / (CONTROLS_LABEL + ".plist")
+    desktop_path = Path.home() / ".config" / "autostart" / "common-controls.desktop"
+    if system == "Darwin" and mac_path.exists():
+        return
+    if system == "Linux" and desktop_path.exists():
+        return
+    if system == "Windows":
+        found = subprocess.run(["schtasks", "/query", "/tn", CONTROLS_TASK], capture_output=True)
+        if found.returncode == 0:
+            return
+    command = _controls_command()
+    if system == "Darwin":
+        install_macos_service(command, label=CONTROLS_LABEL)
+    elif system == "Windows":
+        install_windows_service(command, name=CONTROLS_TASK)
+    elif system == "Linux":
+        desktop_path.parent.mkdir(parents=True, exist_ok=True)
+        # Desktop Entry Exec quoting: reserved characters must remain literal, including percent codes.
+        def desktop_argument(value):
+            # Exec has two decoding passes: Desktop Entry string escapes, then argument quoting.
+            quoted = '"' + value.replace('\\', '\\\\').replace('"', '\\"').replace('`', '\\`').replace('$', '\\$').replace('%', '%%') + '"'
+            return quoted.replace('\\', '\\\\').replace('\n', '\\n').replace('\r', '\\r').replace('\t', '\\t')
+        quoted = ' '.join(desktop_argument(a) for a in command)
+        desktop_path.write_text("[Desktop Entry]\nType=Application\nName=Common resource controls\nExec="
+                                + quoted + "\nTerminal=false\n")
+        subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, start_new_session=True)
 
 
 def install_permanent(args: argparse.Namespace) -> None:
@@ -1665,6 +1843,19 @@ def install_permanent(args: argparse.Namespace) -> None:
         install_windows_service(argv)
     else:
         die(f"--permanent isn't supported on {system}")
+    if getattr(args, "network", None) is not None:
+        path = service_config_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        limits = {name: getattr(args, name, None) for name in
+                  ("stage_gib", "cpu_threads", "compute_percent", "bandwidth_mbps")}
+        temporary = path.with_suffix(".tmp")
+        temporary.write_text(json.dumps({"argv": argv, "limits": limits}, indent=2) + "\n")
+        temporary.replace(path)
+        if not getattr(args, "no_controls", False):
+            try:
+                install_controls()
+            except (OSError, RuntimeError, subprocess.SubprocessError) as e:
+                print(comment(f"The node is running, but tray setup failed: {e}. Retry with common join --controls."))
 
 
 def remove_permanent() -> None:
@@ -1677,6 +1868,17 @@ def remove_permanent() -> None:
         remove_windows_service()
     else:
         die(f"--permanent isn't supported on {system}")
+    service_config_path().unlink(missing_ok=True)
+    if system == "Darwin":
+        path = Path.home() / "Library" / "LaunchAgents" / (CONTROLS_LABEL + ".plist")
+        path.unlink(missing_ok=True)
+        subprocess.run(["launchctl", "bootout", f"gui/{os.getuid()}/{CONTROLS_LABEL}"], capture_output=True)
+    elif system == "Windows":
+        subprocess.run(["schtasks", "/end", "/tn", CONTROLS_TASK], capture_output=True)
+        subprocess.run(["schtasks", "/delete", "/f", "/tn", CONTROLS_TASK], capture_output=True)
+    elif system == "Linux":
+        (Path.home() / ".config" / "autostart" / "common-controls.desktop").unlink(missing_ok=True)
+        # The panel notices the removed config and exits; it never restarts the node by itself.
 
 
 def _load_layers():
@@ -1712,7 +1914,8 @@ def layer_network_supported() -> bool:
 
 
 # The layer-network models, by name. Must match NETWORK_MODELS in commonnet/node.py (a test checks it).
-NETWORK_MODEL_NAMES = ("qwen3-8b", "bonsai-8b", "bonsai-27b", "bonsai-2-9b", "bonsai-2-27b")
+NETWORK_MODEL_NAMES = ("qwen3-8b", "bonsai-8b", "bonsai-27b", "bonsai-2-9b", "bonsai-2-27b",
+                       "nanbeige4.3-33b", "qwen3.5-35b-a3b", "qwen3.5-122b-a10b")
 
 
 def model_names_a_network(args: argparse.Namespace) -> None:
@@ -1744,8 +1947,9 @@ def choose_mode(args: argparse.Namespace, supported=None) -> str:
     return "network" if (supported or layer_network_supported)() else "legacy"
 
 
-LAYER_FIRST_NOTICE = ("`common join` now joins the decentralised layer network. "
-                      "To run this machine as a whole-model gateway node like before, use `common join --legacy`.")
+LAYER_FIRST_NOTICE = ("`common join` serves a slice of the shared model in the background. "
+                      "Use the menu-bar/tray controls to set your contribution, and ask with `common ask`. "
+                      "For a terminal session, run `common join --foreground`.")
 
 
 def announce_layer_first(marker: Path | None = None, printer=print) -> bool:
@@ -1762,7 +1966,7 @@ def announce_layer_first(marker: Path | None = None, printer=print) -> bool:
     return True
 
 
-def run_network_member(network: str | None, node_args: list[str] | None = None) -> None:
+def run_network_member(network: str | None, node_args: list[str] | None = None, *, debug: bool = False) -> None:
     """Join the decentralised layer network: set up a runtime, then serve a slice of the shared model.
 
     layers.py (beside this file) does the work; a copy of join.py that predates it fetches it
@@ -1774,7 +1978,8 @@ def run_network_member(network: str | None, node_args: list[str] | None = None) 
                      f"join.py needs layers.py beside it to join the layer network. Fetch it from\n"
                      f"  https://github.com/{REPO}/tree/main/join")
     try:
-        code = layers.run(network or None, node_args or [])
+        with layers.JoinDisplay(debug=debug) as display:
+            code = layers.run(network or None, node_args or [], display=display)
     except layers.LayersError as e:
         die(str(e))
     except KeyboardInterrupt:
@@ -1787,6 +1992,13 @@ def main() -> None:
     sys.stdout.reconfigure(line_buffering=True)
     _enable_windows_ansi()
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--version", action="version", version=f"{RELEASE} · v{VERSION} Beta")
+    counts = parser.add_mutually_exclusive_group()
+    counts.add_argument("--nodes", type=int, choices=range(1, 8), metavar="1-7",
+                        help="planned nodes: 1-2 Qwen3-8B, 3-6 Qwen3.5-35B-A3B, 7 Qwen3.5-122B-A10B")
+    for count in range(1, 8):
+        counts.add_argument(f"--{count}", dest="nodes", action="store_const", const=count,
+                            help=f"same as --nodes {count}")
     parser.add_argument("--gateway", default=os.environ.get("COMMON_GATEWAY_URL", DEFAULT_GATEWAY), help="Gateway base URL (default: the shared Common Network gateway)")
     parser.add_argument("--model", default=None, help=f"A layer-network model by name ({', '.join(NETWORK_MODEL_NAMES)}), the same as --network NAME. Any other value is a catalogue id or raw model tag for the retired whole-model gateway (see --auto, --list-catalogue)")
     # The v0.2 RPC-group prototype was removed; the layer network (--network) replaced it. These stay
@@ -1797,21 +2009,24 @@ def main() -> None:
     parser.add_argument("--port", type=int, default=None, help=argparse.SUPPRESS)
     parser.add_argument("--network", nargs="?", const="", default=None, metavar="MODEL|URL|FILE", help=f"Join the decentralised layer network: serve a slice of the shared model as a peer. Choose {', '.join(NETWORK_MODEL_NAMES)}, or give a seed peer URL or manifest file (default: COMMONNET_NETWORK or the built-in seeds). No gateway registration")
     parser.add_argument("--layers", metavar="A-B", help="With the layer network: serve exactly this window of layers (for example 27-36) instead of the one the network picks for you. It must start and end on a stage boundary and fit in memory")
-    parser.add_argument("--stage-gib", type=float, default=None, metavar="GIB", help="With the layer network: how much memory to offer, in GiB (default: detected). Raise it if a window is just over what this machine offers and you can spare the memory")
-    parser.add_argument("--local-front", metavar="N|auto|on", default=None, help="With the layer network: also hold the first layers (N = a stage boundary, on = the first stage, auto = only if this machine is fast and has the memory) and run them in the chat client, so your prompts never leave this machine and the first network hop disappears. Costs memory (about 1 GB for 9 layers of Qwen3-8B 4-bit) and helps only this machine's own chat. Default off (or set COMMONNET_LOCAL_FRONT)")
+    parser.add_argument("--stage-gib", "--memory-gib", type=float, default=None, metavar="GIB", help="With the layer network: how much memory to offer, in GiB (default: detected). Raise it if a window is just over what this machine offers and you can spare the memory")
+    parser.add_argument("--cpu-threads", type=int, help="Maximum PyTorch/OpenMP CPU compute threads (positive integer)")
+    parser.add_argument("--compute-percent", type=float, help="Inference duty cycle for CPU/GPU: 1-100 percent; inserts idle time after each stage step")
+    parser.add_argument("--bandwidth-mbps", type=float, help="Aggregate model-download and peer payload pacing in megabits/sec (positive; excludes protocol overhead and discovery)")
+    parser.add_argument("--local-front", metavar="N|auto|on|off", default=None, help="With the layer network: also hold the first layers (N = a stage boundary; on = first stage; auto = only when fast and memory fits) in the chat client, so prompts stay local and the first network hop disappears. Auto is the default; use off or COMMONNET_LOCAL_FRONT=off to disable. It can use about 1 GB for Qwen3-8B and helps this machine's own chat")
     parser.add_argument("--no-draft", action="store_true", help="With the layer network: turn off speculative decoding in the local chat API (same as COMMONNET_DRAFT=0)")
     parser.add_argument("--no-api", action="store_true", help="With the layer network: do not serve the local chat API (on by default, so `common ask` and chat apps work). Saves the ~1 GB client part of the model")
     parser.add_argument("--api", nargs="?", const=11440, default=None, type=int, metavar="PORT", help="With --network: also serve an OpenAI-compatible chat API on 127.0.0.1:PORT (default 11440) from the same process, so a desktop app or any OpenAI-style client can chat with the network. The client part of the model (about 1 GB for Qwen3-8B) loads in the background")
     parser.add_argument("--no-direct", action="store_true", help="With the layer network: tunnel only, never try a direct connection (peers are still found through the gateway directory)")
     parser.add_argument("--auto-direct", action="store_true", help=argparse.SUPPRESS)  # old installed services
-    parser.add_argument("--direct", action="store_true", help="With the layer network (experimental): serve over TLS on a public address and be found through a DHT, with no Cloudflare tunnel unless this machine proves unreachable. Default off; see docs/layer-network.md")
+    parser.add_argument("--direct", action="store_true", help="With the layer network (experimental): force serving over TLS on a public address, found through a DHT. A plain join already tries a direct WebRTC path and falls back to a tunnel; --no-direct skips that. See docs/layer-network.md")
     parser.add_argument("--bootstrap", action="append", default=[], metavar="HOST:PORT", help="With --direct: a DHT node to join through (repeatable)")
     parser.add_argument("--direct-port", type=int, default=None, metavar="N", help="With --direct: the TCP port to serve on (default: any free port; set it when you forward a port by hand)")
     parser.add_argument("--public-ip", metavar="IP", help="With --direct: your public IPv4, for a port you forwarded by hand")
     parser.add_argument("--external-port", type=int, metavar="N", help="With --direct: the TCP port the internet uses to reach --direct-port (default: the same)")
     parser.add_argument("--dht-port", type=int, default=None, metavar="N", help="With --direct: UDP port for the DHT (default: any)")
     parser.add_argument("--no-tunnel-fallback", action="store_true", help="With --direct: refuse to start rather than use a tunnel when this machine is not reachable")
-    parser.add_argument("--legacy", action="store_true", help="Run as a whole-model gateway node (the original network) instead of the default layer network")
+    parser.add_argument("--legacy", action="store_true", help="Retired: the old whole-model gateway. This flag no longer joins anything; run `common join` with no flags")
     parser.add_argument("--auto", action="store_true", help="Accept the network's recommended model automatically, no confirmation prompt")
     parser.add_argument("--list-catalogue", action="store_true", help="List catalogue models this machine can run, then exit")
     # The name and operator are published to the whole network (`GET /nodes`
@@ -1827,21 +2042,52 @@ def main() -> None:
     parser.add_argument("--cost", type=float, default=0, help="Declared cost per 1k tokens (default: 0, it's free)")
     parser.add_argument("--capability", default=None, help="Override the auto-generated capability description")
     parser.add_argument("--no-update", action="store_true", default=bool(os.environ.get("COMMON_NO_UPDATE")), help="Skip the self-update check (useful when hacking on this script locally)")
+    parser.add_argument("--debug", action="store_true", help="Show full join logs from the start (press d while joining to toggle)")
     parser.add_argument("--lan", action="store_true", help="Use a LAN worker address instead of a Cloudflare tunnel; still registers with --gateway (production by default).")
-    parser.add_argument("--permanent", action="store_true", help="Install as a background service that starts at login/boot and restarts if it crashes, then exit")
+    parser.add_argument("--controls", action="store_true", help="Open the background node's menu-bar/tray resource controls")
+    parser.add_argument("--no-controls", action="store_true", help="Install the background node without desktop controls (servers)")
+    operation = parser.add_mutually_exclusive_group()
+    operation.add_argument("--permanent", action="store_true", help="Install as a background service: starts at login and recovers after crashes (the common join CLI default)")
+    operation.add_argument("--foreground", action="store_true", help="Serve in this terminal instead of installing the background service; Ctrl+C stops the node")
     parser.add_argument("--check", action="store_true", help="Check that this machine can join the layer network (reads only: nothing is installed, downloaded or started), then exit")
     parser.add_argument("--remove-permanent", action="store_true", help="Remove the background service installed by --permanent, then exit")
     args = parser.parse_args()
+    if args.nodes is not None:
+        if args.network is not None or args.model or args.legacy or args.lan or args.list_catalogue or args.remove_permanent:
+            parser.error("--nodes/--1 through --7 selects a model; do not combine it with --network, --model, or legacy options")
+        args.network = ""  # select the layer-network path; commonnet resolves the preset
     try:
         model_names_a_network(args)
     except ValueError as e:
         parser.error(str(e))
+
+    for name in ("stage_gib", "cpu_threads", "compute_percent", "bandwidth_mbps"):
+        value = getattr(args, name)
+        if value is not None and (not math.isfinite(value) or value <= 0):
+            parser.error(f"--{name.replace('_', '-')} must be finite and positive")
+    if args.compute_percent is not None and not 1 <= args.compute_percent <= 100:
+        parser.error("--compute-percent must be between 1 and 100")
+
+    if args.controls:
+        if not service_config_path().is_file():
+            parser.error("Install a background node with common join --permanent first")
+        command = _controls_command()
+        if os.name == "nt":
+            log_path = Path.home() / ".common-network" / "join.log"
+            with log_path.open("ab") as log:
+                subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=log,
+                                 stderr=subprocess.STDOUT, **_hidden_windows_console())
+        else:
+            subprocess.Popen(command, stdin=subprocess.DEVNULL, start_new_session=True)
+        return
 
     if args.check:
         layers = _load_layers()
         if layers is None:
             die("layers.py is missing: join.py needs it beside it to check the layer network. "
                 "Re-run the installer to fetch it.")
+        if args.nodes is not None:
+            print(f"Node preset {args.nodes}: this checks the machine; model-specific memory is checked when joining.")
         sys.exit(layers.report(layers.preflight()))
 
     # Before updates, catalogue lookup, identity reads, tunnel creation or any
@@ -1874,6 +2120,8 @@ def main() -> None:
         parser.error("--bootstrap, --public-ip, --external-port, --direct-port, --dht-port and --no-tunnel-fallback need --direct")
     if args.layers and mode != "network":
         parser.error("--layers is only used with the layer network (--network, or a plain join on a machine that can serve it)")
+    if _resource_flags(args) and mode != "network":
+        parser.error("resource limits are only used with the layer network")
     if args.stage_gib and mode != "network":
         parser.error("--stage-gib is only used with the layer network (--network, or a plain join on a machine that can serve it)")
     if args.local_front and mode != "network":
@@ -1894,18 +2142,23 @@ def main() -> None:
             apply_update_and_restart(remote)
 
     print(paper(BANNER, bold=True))
+    print(f"{RELEASE} · v{VERSION} Beta")
 
     if args.remove_permanent:
         remove_permanent()
         return
 
     if args.network is not None:
-        if defaulted:
-            announce_layer_first()
         if args.permanent:
             install_permanent(args)
             return
+        if args.cpu_threads:
+            # Set these before launching the runtime: BLAS reads them when its libraries import.
+            for name in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS", "VECLIB_MAXIMUM_THREADS"):
+                os.environ[name] = str(args.cpu_threads)
         node_args = [] if args.api is None else ["--api", str(args.api)]
+        if args.nodes is not None:
+            node_args += ["--nodes", str(args.nodes)]
         if args.no_draft:
             node_args += ["--no-draft"]
         if args.layers:
@@ -1914,9 +2167,10 @@ def main() -> None:
             node_args += ["--stage-gib", str(args.stage_gib)]
         if args.local_front:
             node_args += ["--local-front", args.local_front]
+        node_args += _resource_flags(args)
         node_args += _direct_flags(args)
         # Direct mode with no network named: the built-in manifest and the DHT, no seed URL (name one with --network URL)
-        run_network_member(args.network or ("dht" if args.direct else None), node_args)
+        run_network_member(args.network or ("dht" if args.direct and args.nodes is None else None), node_args, debug=args.debug)
         return
     if fell_back:
         die("this machine cannot join the Common network: it needs macOS, Windows or Linux with Python 3.10+ "
@@ -2261,4 +2515,14 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    # Installed copies are siblings; a checkout keeps the CLI in common/.
+    cli_dir = Path(__file__).resolve().parent.parent / "common"
+    if cli_dir.is_dir():
+        sys.path.insert(0, str(cli_dir))
+    try:
+        from common import cli
+    except ImportError:
+        # Standalone join.py remains usable without the full CLI installed.
+        main()
+    else:
+        cli(main)

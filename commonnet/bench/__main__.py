@@ -28,7 +28,6 @@ def build_parser():
     p.add_argument("--live", metavar="URL_OR_MANIFEST", nargs="?", const="dht",
                    help="benchmark a REAL running network: a peer URL (as serve --network takes) or a manifest file")
     p.add_argument("--prompt-lens", help="with --live: comma list of prompt lengths in tokens (default 16,256,1024)")
-    p.add_argument("--lan", action="store_true", help="with --live: find the network's peers on this LAN by multicast")
     p.add_argument("--checkpoint", help="with --live: local client checkpoint (default: the manifest's client_repo)")
     p.add_argument("--client-format", choices=["mlx4", "fp16", "fp32"], default="mlx4", help="with --live")
     p.add_argument("--draft", nargs="?", const="mlx-community/Qwen3-0.6B-4bit", default=None, metavar="MODEL",
@@ -95,7 +94,7 @@ def run_live_cli(args, make_client=None) -> int:
         args.checkpoint, client_format=args.client_format, draft=bool(args.draft), draft_model=args.draft,
         draft_k=args.draft_k)
     report = live.run_live(args.live, make_client=make_client, bootstrap=args.bootstrap, cases=cases, repeats=args.repeats,
-                           draft=bool(args.draft), draft_k=args.draft_k, lan=args.lan)
+                           draft=bool(args.draft), draft_k=args.draft_k)
     print(live.format_report(report))
     print()
     print(live.one_line(report))

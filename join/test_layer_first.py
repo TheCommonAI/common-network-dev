@@ -1,4 +1,4 @@
-"""`common join` defaults to the layer network; the whole-model gateway node is --legacy; services keep their mode."""
+"""`common join` defaults to the layer network; --legacy still parses for old services; they keep their recorded mode."""
 import argparse
 import ast
 import json
@@ -120,7 +120,7 @@ class Notice(unittest.TestCase):
             self.assertTrue(join.announce_layer_first(marker, lines.append))
             self.assertFalse(join.announce_layer_first(marker, lines.append))
             self.assertEqual(len(lines), 1)
-            self.assertIn("--legacy", lines[0])
+            self.assertIn("common ask", lines[0])
 
 
 HARNESS = textwrap.dedent('''
@@ -130,7 +130,7 @@ HARNESS = textwrap.dedent('''
     calls = []
     join.layer_network_supported = lambda: {supported}
     join.announce_layer_first = lambda *a, **k: calls.append("notice")
-    join.run_network_member = lambda network, *a: calls.append(("network", network))
+    join.run_network_member = lambda network, *a, **k: calls.append(("network", network))
     join.install_permanent = lambda args: calls.append(("service", args.network))
     class Legacy(Exception): pass
     def legacy(*a, **k): raise Legacy()
@@ -152,8 +152,11 @@ def dispatch(argv, supported=True):
 
 
 class Dispatch(unittest.TestCase):
-    def test_plain_join_goes_to_the_layer_network_and_says_so_once(self):
-        self.assertEqual(dispatch([]), ["notice", ["network", None]])
+    def test_direct_launcher_stays_foreground_for_existing_services(self):
+        self.assertEqual(dispatch([]), [["network", None]])
+
+    def test_foreground_keeps_the_layer_network_in_the_terminal(self):
+        self.assertEqual(dispatch(["--foreground"]), [["network", None]])
 
     def test_legacy_flag_goes_to_the_gateway_path(self):
         self.assertEqual(dispatch(["--legacy"]), ["legacy"])
@@ -181,7 +184,7 @@ class Dispatch(unittest.TestCase):
         self.assertEqual(dispatch(["--network", "https://x.example"]), [["network", "https://x.example"]])
 
     def test_permanent_installs_a_service_in_the_mode_it_would_run(self):
-        self.assertEqual(dispatch(["--permanent"]), ["notice", ["service", ""]])
+        self.assertEqual(dispatch(["--permanent"]), [["service", ""]])
         self.assertEqual(dispatch(["--permanent", "--legacy"]), ["legacy"])  # legacy path installs after resolving a model
 
 

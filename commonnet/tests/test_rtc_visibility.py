@@ -4,7 +4,6 @@ import unittest
 from contextlib import redirect_stderr
 from unittest import mock
 
-from commonnet.net import client as client_module
 from commonnet.net import rtc
 from commonnet.net.client import BlockClient, RemoteError, RtcPeers, Unreachable, _short
 
@@ -17,20 +16,7 @@ def make(**kw):
     return BlockClient(token=None, retries=0, rtc_log=logs.append, **kw), logs
 
 
-class Isolated(unittest.TestCase):
-    """Each test starts with no process-wide WebRTC links or STUN results. A node run earlier in the same process
-    leaves links behind (one per endpoint, by design), and those would answer for URL here."""
-
-    def setUp(self):
-        for patch in (mock.patch.dict(client_module._RTC_LINKS, clear=True),
-                      mock.patch.dict(rtc._stun_cache, clear=True),
-                      mock.patch.object(client_module, "_RTC_INFLIGHT", set()),
-                      mock.patch.object(client_module, "LOCAL_ENDPOINTS", set())):
-            patch.start()
-            self.addCleanup(patch.stop)
-
-
-class StunOrder(Isolated):
+class StunOrder(unittest.TestCase):
     def test_reachable_server_goes_first(self):
         urls = ("stun:a:1", "stun:b:2", "stun:c:3")
         ordered, ok = rtc.order_stun(urls, probe=lambda u: u == "stun:c:3", now=lambda: 1e9)
@@ -49,7 +35,7 @@ class StunOrder(Isolated):
         self.assertLessEqual(len(rtc.DEFAULT_STUN_URLS), 4)
 
 
-class JoinSummary(Isolated):
+class JoinSummary(unittest.TestCase):
     def test_missing_dependency_is_named(self):
         with mock.patch.object(rtc, "available", return_value=False):
             line = rtc.join_summary(True)
@@ -65,7 +51,7 @@ class JoinSummary(Isolated):
             self.assertIn("no STUN server answered", rtc.join_summary(True))
 
 
-class Reasons(Isolated):
+class Reasons(unittest.TestCase):
     def test_short_reasons_carry_no_secrets(self):
         self.assertIn("HTTP 503", _short(RemoteError(503, "Bearer abcdef secret sdp v=0")))
         self.assertNotIn("secret", _short(RemoteError(503, "Bearer abcdef secret")))
@@ -74,7 +60,7 @@ class Reasons(Isolated):
         self.assertIn("ICE", _short(rtc.RtcUnavailable("ICE/DTLS did not connect within 30s")))
 
 
-class Report(Isolated):
+class Report(unittest.TestCase):
     def test_tunnel_with_old_peer_reason_and_log(self):
         client, logs = make()
         caps_less = dict(HEALTH)
@@ -149,7 +135,7 @@ class Report(Isolated):
         self.assertTrue(logs)
 
 
-class AskVerbose(Isolated):
+class AskVerbose(unittest.TestCase):
     def test_transport_lines(self):
         import importlib.util
         from pathlib import Path

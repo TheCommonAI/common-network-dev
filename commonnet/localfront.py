@@ -2,7 +2,8 @@
 
 The client then embeds and runs layers 0..F locally and sends the hidden state straight to the peer that holds layer F
 onward. That removes the client-to-first-peer hop and keeps the prompt tokens off the network (peers only ever receive
-layer-F hidden states). It costs the memory of those layers and only helps the machine that asks. Off by default.
+layer-F hidden states). It costs the memory of those layers and only helps the machine that asks. The CLI defaults to
+the memory-and-speed-gated `auto` setting; programmatic Node users can leave it off.
 
 The front is a block of the usual kind (factory.build_block) that is not served over HTTP. It appears in a route as the
 endpoint FRONT_NAME [0, F); HttpTransport runs it locally and sends the rest of the route to peers.
@@ -11,6 +12,7 @@ from __future__ import annotations
 
 import os
 import statistics
+import threading
 import time
 from dataclasses import dataclass
 
@@ -44,14 +46,9 @@ def parse_setting(value) -> str | int | None:
     raise FrontConfigError(f"--local-front wants a layer count, auto or off, got {value!r}")
 
 
-DEFAULT_SETTING = "auto"   # the front runs by default where this machine is fast enough and has the memory for it
-
-
 def setting_from(arg, environ=None):
-    """The flag wins over COMMONNET_LOCAL_FRONT; both absent means auto (the default); 0 or off means off."""
+    """The flag wins over COMMONNET_LOCAL_FRONT; both absent means off."""
     env = os.environ if environ is None else environ
-    if arg is None and ENV not in env:
-        return DEFAULT_SETTING
     return parse_setting(arg if arg is not None else env.get(ENV))
 
 
@@ -123,6 +120,9 @@ class LocalFront:
 
     def __init__(self, block, end: int, owned: bool = True):
         self.block, self.end, self.owned = block, int(end), owned
+        self.on_session_close = None
+        self._stage_ms: dict[str, float] = {}
+        self._timing_lock = threading.Lock()
 
     @property
     def has_ids(self) -> bool:
@@ -140,18 +140,34 @@ class LocalFront:
         """Token ids through embedding and layers [0, F): the hidden state (1, T, hidden) that goes to the first peer."""
         if start_pos == 0:
             self.block.open(session_id)
-        return from_wire(self.block.forward(session_id, self.block.embed(list(ids)), start_pos))
+        started = time.perf_counter()
+        try:
+            return from_wire(self.block.forward(session_id, self.block.embed(list(ids)), start_pos))
+        finally:
+            with self._timing_lock:
+                self._stage_ms[session_id] = self._stage_ms.get(session_id, 0.0) + (time.perf_counter() - started) * 1000
 
     def forward_hidden(self, session_id: str, hidden: torch.Tensor, start_pos: int) -> torch.Tensor:
         if start_pos == 0:
             self.block.open(session_id)
-        return from_wire(self.block.forward(session_id, to_wire(hidden), start_pos)).to(hidden.dtype)
+        started = time.perf_counter()
+        try:
+            return from_wire(self.block.forward(session_id, to_wire(hidden), start_pos)).to(hidden.dtype)
+        finally:
+            with self._timing_lock:
+                self._stage_ms[session_id] = self._stage_ms.get(session_id, 0.0) + (time.perf_counter() - started) * 1000
 
     def truncate(self, session_id: str, length: int) -> None:
         self.block.truncate(session_id, length)
 
     def close(self, session_id: str) -> None:
-        self.block.close(session_id)
+        try:
+            self.block.close(session_id)
+        finally:
+            with self._timing_lock:
+                stage_ms = self._stage_ms.pop(session_id, 0.0)
+            if self.on_session_close is not None and stage_ms > 0:
+                self.on_session_close(stage_ms, None)
 
     def shutdown(self) -> None:
         if self.owned:
