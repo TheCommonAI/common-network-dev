@@ -5,7 +5,7 @@
 #
 # (commonai.com.au redirects to this file on GitHub — the repository stays the
 # single source of truth. The long form works too:
-#   irm https://raw.githubusercontent.com/TheCommonAI/common-network/main/install.ps1 | iex )
+#   irm https://raw.githubusercontent.com/TheCommonAI/common-network-dev/main/install.ps1 | iex )
 #
 # Installs `common` (ask / join / status / …), `common-chat`, and `common-join`,
 # plus cloudflared if it is missing (other peers reach this machine through a
@@ -18,7 +18,7 @@
 
 $ErrorActionPreference = "Stop"
 
-$Repo = "TheCommonAI/common-network"
+$Repo = "TheCommonAI/common-network-dev"
 $InstallDir = "$env:USERPROFILE\.common-network"
 $BinDir = "$InstallDir\bin"
 $Raw = "https://raw.githubusercontent.com/$Repo/main"
