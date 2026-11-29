@@ -4,7 +4,7 @@
 The Common Network (v0.5.2 Beta).
 
 Copyright (C) 2026 Common AI Inc. Licensed under AGPL-3.0; see LICENSE at
-https://github.com/TheCommonAI/common-network. This program comes with
+https://github.com/TheCommonAI/common-network-dev. This program comes with
 ABSOLUTELY NO WARRANTY.
 
 Usage:
@@ -98,7 +98,7 @@ IDENTITY_PATH = Path.home() / ".common-network" / "identity.json"
 VERSION = "0.5.2"
 RELEASE = "The Common Network"
 DEFAULT_GATEWAY = "https://gateway-production-b820.up.railway.app"
-REPO = "TheCommonAI/common-network"
+REPO = "TheCommonAI/common-network-dev"
 UPDATE_URL = f"https://raw.githubusercontent.com/{REPO}/main/common/common.py"
 JOIN_SCRIPT_URL = f"https://raw.githubusercontent.com/{REPO}/main/join/join.py"
 INSTALL_DIR = Path.home() / ".common-network"
