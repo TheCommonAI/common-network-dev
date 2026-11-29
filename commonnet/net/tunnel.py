@@ -57,7 +57,7 @@ class LauncherError(RuntimeError):
     """The launcher could not bring the block up. Its message says why."""
 
 
-JOIN_FILES_URL = "https://raw.githubusercontent.com/TheCommonAI/common-network/main/join/{}"
+JOIN_FILES_URL = "https://raw.githubusercontent.com/TheCommonAI/common-network-dev/main/join/{}"
 JOIN_FILES = ("join.py", "worker.py", "runtime.py")
 
 
