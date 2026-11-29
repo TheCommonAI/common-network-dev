@@ -103,6 +103,7 @@ set PATH=$BinDir;%PATH%
 "$PythonExe" -u "$InstallDir\common.py" %*
 "@
 Set-Content -Path "$BinDir\common.cmd" -Value $commonWrapper
+Set-Content -Path "$BinDir\common-dev.cmd" -Value $commonWrapper
 Set-Content -Path "$BinDir\cmn.cmd" -Value $commonWrapper
 
 # --- common-join (needs cloudflared; fetches its own runtime and weights) ---
@@ -149,9 +150,9 @@ if ($userPath -notlike "*$BinDir*") {
 Write-Host ""
 Write-Host "Common v0.5.2 Beta is installed. Open a new terminal, then run:"
 Write-Host ""
-Write-Host "    common join --check  # can this machine join? checks only"
+Write-Host "    common-dev join --check  # can this machine join? checks only"
 if ($joinInstalled) {
-    Write-Host "    common join          # start your background node and tray"
+    Write-Host "    common-dev join          # start your background node and tray"
     Write-Host "    common ask `"...`"     # ask the network (needs join running)"
     Write-Host ""
     Write-Host "(The first join sets up a private Python environment and downloads"
