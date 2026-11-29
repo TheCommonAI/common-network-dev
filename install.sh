@@ -6,14 +6,14 @@
 #
 # (commonai.com.au redirects to this file on GitHub — the repository stays the
 # single source of truth. The long form works too:
-#   curl -fsSL https://raw.githubusercontent.com/TheCommonAI/common-network/main/install.sh | sh )
+#   curl -fsSL https://raw.githubusercontent.com/TheCommonAI/common-network-dev/main/install.sh | sh )
 #
 # Installs `common` (ask / join / status / …), `common-chat`, and `common-join`,
 # plus cloudflared if it is missing (other peers reach this machine through a
 # Cloudflare quick tunnel). Python is downloaded automatically when needed.
 set -euo pipefail
 
-REPO="TheCommonAI/common-network"
+REPO="TheCommonAI/common-network-dev"
 INSTALL_DIR="$HOME/.common-network"
 BIN_DIR="$INSTALL_DIR/bin"
 RAW="https://raw.githubusercontent.com/$REPO/main"
