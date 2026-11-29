@@ -65,7 +65,7 @@ NETWORK_MODELS = {
     "qwen3.5-122b-a10b": "qwen3.5-122b-a10b.json",
 }
 # Seeds change without a release: this file on main lists peers that are normally up.
-SEEDS_URL = "https://raw.githubusercontent.com/TheCommonAI/common-network/main/commonnet/networks/seeds.json"
+SEEDS_URL = "https://raw.githubusercontent.com/TheCommonAI/common-network-dev/main/commonnet/networks/seeds.json"
 
 RESIGN_SECONDS = 15.0
 REBALANCE_SECONDS = 60.0
