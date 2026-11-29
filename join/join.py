@@ -4,7 +4,7 @@
 The Common Network (v0.5.2 Beta).
 
 Copyright (C) 2026 Common AI Inc. Licensed under AGPL-3.0; see LICENSE at
-https://github.com/TheCommonAI/common-network. This program comes with
+https://github.com/TheCommonAI/common-network-dev. This program comes with
 ABSOLUTELY NO WARRANTY.
 
 Serves a slice of the shared model's layers on this machine. First run sets
@@ -125,7 +125,7 @@ DEFAULT_GATEWAY = "https://gateway-production-b820.up.railway.app"
 
 VERSION = "0.5.2"
 RELEASE = "The Common Network"
-REPO = "TheCommonAI/common-network"
+REPO = "TheCommonAI/common-network-dev"
 UPDATE_URL = f"https://raw.githubusercontent.com/{REPO}/main/join/join.py"
 
 # Everything join.py drives that lives beside it, and has to be refreshed when
