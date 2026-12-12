@@ -13,7 +13,7 @@ import subprocess
 from commonnet import __version__
 
 
-BUNDLE_ID = 'network.common.tray'
+BUNDLE_ID = 'network.common.dev.tray'
 
 
 def install_app(source=None, destination=None):
@@ -25,7 +25,7 @@ def install_app(source=None, destination=None):
         raise RuntimeError('The native tray download is incomplete. Update Common and try again.')
     if hashlib.sha256((native / 'CommonTray.swift').read_bytes()).hexdigest() != manifest['source_sha256']:
         raise RuntimeError('The native tray source and build do not match. Update Common and try again.')
-    app = Path(destination) if destination else Path.home() / '.common-network' / 'apps' / 'Common.app'
+    app = Path(destination) if destination else Path.home() / '.common-network-dev' / 'apps' / 'Common-dev.app'
     executable = app / 'Contents' / 'MacOS' / 'CommonTray'
     resources = app / 'Contents' / 'Resources'
     executable.parent.mkdir(parents=True, exist_ok=True)
@@ -36,8 +36,8 @@ def install_app(source=None, destination=None):
     os.replace(staged, executable)
     for name in ('tray-template.svg', 'tray-white.svg'):
         shutil.copyfile(package / 'assets' / name, resources / name)
-    info = {'CFBundleIdentifier': BUNDLE_ID, 'CFBundleName': 'Common',
-            'CFBundleDisplayName': 'Common', 'CFBundleExecutable': 'CommonTray',
+    info = {'CFBundleIdentifier': BUNDLE_ID, 'CFBundleName': 'Common-dev',
+            'CFBundleDisplayName': 'Common-dev', 'CFBundleExecutable': 'CommonTray',
             'CFBundlePackageType': 'APPL', 'CFBundleInfoDictionaryVersion': '6.0',
             'CFBundleShortVersionString': __version__, 'CFBundleVersion': '2',
             'CommonBuildSource': manifest['source_sha256'],

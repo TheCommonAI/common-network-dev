@@ -1,6 +1,6 @@
 """A local OpenAI-compatible API in front of the layer network.
 
-    python -m commonnet.serve --network URL|FILE [--port 11440]
+    python -m commonnet.serve --network URL|FILE [--port 11441]
 
     GET  /v1/models
     POST /v1/chat/completions      {"messages": [...], "max_tokens": 256, "temperature": 0.7, "top_p": 1, "stream": true}
@@ -34,7 +34,7 @@ from commonnet import web_search
 from commonnet import artifacts as artifact_mod
 from commonnet import chatui
 
-DEFAULT_PORT = 11440
+DEFAULT_PORT = 11441
 MAX_BODY_BYTES = 1 << 20
 DEFAULT_MAX_TOKENS = 256
 HARD_MAX_TOKENS = 4096
@@ -42,7 +42,7 @@ HARD_MAX_TOKENS = 4096
 # by default: a cut-off artifact is always invalid, so the 256-token chat default would
 # turn most artifact attempts into parse errors. Explicit max_tokens still wins.
 DEFAULT_ARTIFACT_MAX_TOKENS = HARD_MAX_TOKENS
-DEFAULT_TEMPERATURE = 0.7   # a request with no "temperature" is sampled, so it never speculates; `common ask` sends 0
+DEFAULT_TEMPERATURE = 0.7   # a request with no "temperature" is sampled, so it never speculates; `common-dev ask` sends 0
 DEFAULT_DRAFT = "mlx-community/Qwen3-0.6B-4bit"
 TORCH_DRAFT = "Qwen/Qwen3-0.6B"
 _USE_NETWORK_GATEWAY = object()

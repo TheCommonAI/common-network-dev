@@ -1,4 +1,6 @@
-# Common Network
+# Common Network — Development
+
+This development build installs separately from the public CLI and does not enrol in or wait for the Adelaide launch. Use `common-dev` commands and local API port 11441. Existing installations made with the old dev installer should reinstall using the command below; the new installer does not migrate or delete public files.
 
 ![Common.](assets/common-banner.png)
 
@@ -25,45 +27,45 @@ The former v0.1 whole-model gateway — with a central registry, specialist rout
 macOS / Linux:
 
 ```bash
-curl -fsSL https://commonai.com.au/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/TheCommonAI/common-network-dev/main/install.sh | sh
 ```
 
 Windows (PowerShell):
 
 ```powershell
-irm https://commonai.com.au/install.ps1 | iex
+irm https://raw.githubusercontent.com/TheCommonAI/common-network-dev/main/install.ps1 | iex
 ```
 
 Check the machine before joining, then start a peer:
 
 ```bash
-common join --check
-common join
+common-dev join --check
+common-dev join
 ```
 
-The built-in network is **Nanbeige4.3-33B**. A peer chooses a layer window that fits its available memory, downloads only the weights for that window, and starts serving it. `common join` starts a background service and returns to your terminal. Then ask the network:
+The built-in network is **Nanbeige4.3-33B**. A peer chooses a layer window that fits its available memory, downloads only the weights for that window, and starts serving it. `common-dev join` starts a background service and returns to your terminal. Then ask the network:
 
 ```bash
-common ask "What's a good way to learn recursion?"
-common peers
-common status
+common-dev ask "What's a good way to learn recursion?"
+common-dev peers
+common-dev status
 ```
 
-The local OpenAI-compatible API is available at `http://127.0.0.1:11440/v1` while the node is running. Any OpenAI-compatible client can use that endpoint.
+The local OpenAI-compatible API is available at `http://127.0.0.1:11441/v1` while the node is running. Any OpenAI-compatible client can use that endpoint.
 
-The same server hosts a chat page at `http://127.0.0.1:11440/` (loopback browsers only) that renders **artifacts**: charts, tables, forms, calculators, dashboards, diagrams, documents and small interactive pages the model writes alongside its prose. Any API client can opt in by sending `"artifacts": true` with a chat request — completed artifacts arrive as `{"artifact": ...}` stream deltas, or in `message.artifacts` on batch replies, schema-validated and sandboxed so model output can never reach the network, your files, or the host page. `common ask` and `common-chat` notice artifacts from the terminal. `COMMONNET_ARTIFACTS=0` (or `--no-artifacts`) turns the feature and the page off. See [docs/artifacts.md](docs/artifacts.md).
+The same server hosts a chat page at `http://127.0.0.1:11441/` (loopback browsers only) that renders **artifacts**: charts, tables, forms, calculators, dashboards, diagrams, documents and small interactive pages the model writes alongside its prose. Any API client can opt in by sending `"artifacts": true` with a chat request — completed artifacts arrive as `{"artifact": ...}` stream deltas, or in `message.artifacts` on batch replies, schema-validated and sandboxed so model output can never reach the network, your files, or the host page. `common-dev ask` and `common-dev-chat` notice artifacts from the terminal. `COMMONNET_ARTIFACTS=0` (or `--no-artifacts`) turns the feature and the page off. See [docs/artifacts.md](docs/artifacts.md).
 
-Nanbeige can search automatically in its default chat mode. Try `common ask "Search the web for the latest Python release and link the release notes."` The local chat API sends the model's search query to DuckDuckGo and gives Nanbeige up to four result snippets to answer from. It needs internet access and uses no API key. To turn search off, send `"web_search": false` in the API request or set `COMMONNET_WEB_SEARCH=0` in the chat service environment.
+Nanbeige can search automatically in its default chat mode. Try `common-dev ask "Search the web for the latest Python release and link the release notes."` The local chat API sends the model's search query to DuckDuckGo and gives Nanbeige up to four result snippets to answer from. It needs internet access and uses no API key. To turn search off, send `"web_search": false` in the API request or set `COMMONNET_WEB_SEARCH=0` in the chat service environment.
 
-`common join --check` is a read-only preflight: it checks the platform, memory, disk and required network access without installing or downloading anything. The first actual join sets up its private runtime and downloads the selected layer weights. Joining runs in the background by default, recovers from crashes, and resumes at login. Use `common leave` to stop, or `common join --foreground` for a terminal session that ends with Ctrl+C.
+`common-dev join --check` is a read-only preflight: it checks the platform, memory, disk and required network access without installing or downloading anything. The first actual join sets up its private runtime and downloads the selected layer weights. Joining runs in the background by default, recovers from crashes, and resumes at login. Use `common-dev leave` to stop, or `common-dev join --foreground` for a terminal session that ends with Ctrl+C.
 
 ## Background contribution and resource controls
 
 ```bash
-common join                         # background service is the default
-common join --foreground            # optional terminal session
-common join --controls             # reopen menu-bar / tray controls
-common leave                       # stop and remove automatic startup
+common-dev join                         # background service is the default
+common-dev join --foreground            # optional terminal session
+common-dev join --controls             # reopen menu-bar / tray controls
+common-dev leave                       # stop and remove automatic startup
 ```
 
 Click the Common icon in the macOS menu bar for a glass contribution panel.
@@ -91,8 +93,8 @@ requests served to other people.
 The same settings are available from the terminal:
 
 ```bash
-common join --memory-gib 4 --cpu-threads 2 --compute-percent 50 --bandwidth-mbps 20
-common join --no-controls --no-api --local-front off --no-draft  # lean headless node
+common-dev join --memory-gib 4 --cpu-threads 2 --compute-percent 50 --bandwidth-mbps 20
+common-dev join --no-controls --no-api --local-front off --no-draft  # lean headless node
 ```
 
 Limits are cooperative. `--memory-gib` (alias `--stage-gib`) is the estimated
@@ -113,15 +115,15 @@ at login after a restart. Linux uses `systemd --user`; enable lingering with
 after logout. Windows retries failures every minute, up to 999 retries;
 macOS/Linux keep retrying. A sleeping or offline computer cannot serve.
 
-Settings are stored in `~/.common-network/service.json`. Re-run
-`common join` with new flags to replace them. Desktop controls
+Settings are stored in `~/.common-network-dev/service.json`. Re-run
+`common-dev join` with new flags to replace them. Desktop controls
 install their small UI dependencies on first use. Linux requires a supported
 tray (such as an AppIndicator-capable desktop); when unavailable, the sliders
 open in a browser. Use `--no-controls` for headless installations.
 
-Logs: `~/.common-network/join.log` on macOS/Windows, or
-`journalctl --user -u common-join.service -f` on Linux. Detailed join logs also
-live under `~/.common-network/logs/`.
+Logs: `~/.common-network-dev/join.log` on macOS/Windows, or
+`journalctl --user -u common-dev-join.service -f` on Linux. Detailed join logs also
+live under `~/.common-network-dev/logs/`.
 
 ## Models and network selection
 
@@ -143,10 +145,10 @@ For Nanbeige, two 4-bit MLX peers need about 10.5 GiB each in Common’s offered
 Join a named network or a network someone else is hosting:
 
 ```bash
-common join --network qwen3-8b
-common join --network bonsai-8b
-common join --network https://<peer-url>
-common join --network /path/to/manifest.json
+common-dev join --network qwen3-8b
+common-dev join --network bonsai-8b
+common-dev join --network https://<peer-url>
+common-dev join --network /path/to/manifest.json
 ```
 
 The `--model NAME` spelling is an alias for `--network NAME`. Peers must use the same network manifest; peers belonging to different network IDs do not mix. See [docs/bonsai-networks.md](docs/bonsai-networks.md) for model and backend details.
@@ -154,15 +156,15 @@ The `--model NAME` spelling is an alias for `--network NAME`. Peers must use the
 Node-count presets are deployment plans, not guarantees that a given collection of machines has enough memory:
 
 ```bash
-common join --1
-common join --2
-common join --3
-common join --4
-common join --5
-common join --6
-common join --7
+common-dev join --1
+common-dev join --2
+common-dev join --3
+common-dev join --4
+common-dev join --5
+common-dev join --6
+common-dev join --7
 # equivalent long form:
-common join --nodes 7
+common-dev join --nodes 7
 ```
 
 Presets 1–2 target Qwen3-8B, presets 3–6 target Qwen3.5-35B-A3B, and preset 7 targets Qwen3.5-122B-A10B. These larger preset deployments require suitable hardware and further real-world validation; the preset does not establish that the model will fit or perform well on arbitrary machines. Use the named manifest options above for the currently documented Qwen3-8B and Bonsai networks.
@@ -194,15 +196,15 @@ A larger number of peers primarily adds capacity, layer coverage and replicas. I
 ## Commands
 
 ```bash
-common join --check                 # inspect whether this machine can join
-common join                         # join the default Qwen3-8B network
-common ask "..."                    # ask through this machine's local API
-common peers                        # see peers currently known to this node
-common status                       # inspect this node and its served window
-common report                       # review and optionally submit evidence of a bad answer
-common privacy                      # explain what the client and network retain
-common leave                        # leave the network
-common help                         # show available commands
+common-dev join --check                 # inspect whether this machine can join
+common-dev join                         # join the default Qwen3-8B network
+common-dev ask "..."                    # ask through this machine's local API
+common-dev peers                        # see peers currently known to this node
+common-dev status                       # inspect this node and its served window
+common-dev report                       # review and optionally submit evidence of a bad answer
+common-dev privacy                      # explain what the client and network retain
+common-dev leave                        # leave the network
+common-dev help                         # show available commands
 ```
 
 Run `common help` for the full command and flag reference. Developer and operational documentation starts at [docs/README.md](docs/README.md).

@@ -2,23 +2,19 @@
 # Install the Common Network CLI tools (macOS / Linux).
 # The Common Network (v0.5.2 Beta).
 #
-#   curl -fsSL https://commonai.com.au/install.sh | sh
+#   curl -fsSL https://raw.githubusercontent.com/TheCommonAI/common-network-dev/main/install.sh | sh
 #
-# (commonai.com.au redirects to this file on GitHub — the repository stays the
-# single source of truth. The long form works too:
-#   curl -fsSL https://raw.githubusercontent.com/TheCommonAI/common-network-dev/main/install.sh | sh )
-#
-# Installs `common` (ask / join / status / …), `common-chat`, and `common-join`,
+# Installs `common-dev` (ask / join / status / …), `common-dev-chat`, and `common-dev-join`,
 # plus cloudflared if it is missing (other peers reach this machine through a
 # Cloudflare quick tunnel). Python is downloaded automatically when needed.
 set -euo pipefail
 
 REPO="TheCommonAI/common-network-dev"
-INSTALL_DIR="$HOME/.common-network"
+INSTALL_DIR="$HOME/.common-network-dev"
 BIN_DIR="$INSTALL_DIR/bin"
 RAW="https://raw.githubusercontent.com/$REPO/main"
 
-echo "Installing the Common Network (v0.5.2 Beta)..."
+echo "Installing Common-dev (v0.5.2 Beta)..."
 mkdir -p "$BIN_DIR"
 
 OS="$(uname -s)"
@@ -98,23 +94,21 @@ WRAPPER
   chmod +x "$2"
 }
 
-# --- common-chat (always) ---
+# --- common-dev-chat (always) ---
 echo "Downloading the chat client..."
 curl -fsSL "$RAW/chat/chat.py" -o "$INSTALL_DIR/chat.py"
 chmod +x "$INSTALL_DIR/chat.py"
 
-write_wrapper "$INSTALL_DIR/chat.py" "$BIN_DIR/common-chat"
+write_wrapper "$INSTALL_DIR/chat.py" "$BIN_DIR/common-dev-chat"
 
 # --- common (the unified CLI: ask/join/status/peers/...) ---
 echo "Downloading the common CLI..."
 curl -fsSL "$RAW/common/common.py" -o "$INSTALL_DIR/common.py"
 chmod +x "$INSTALL_DIR/common.py"
 
-write_wrapper "$INSTALL_DIR/common.py" "$BIN_DIR/common"
-ln -sf "$BIN_DIR/common" "$BIN_DIR/cmn"
-ln -sf "$BIN_DIR/common" "$BIN_DIR/common-dev"
+write_wrapper "$INSTALL_DIR/common.py" "$BIN_DIR/common-dev"
 
-# --- common-join (needs cloudflared; fetches its own runtime and weights) ---
+# --- common-dev-join (needs cloudflared; fetches its own runtime and weights) ---
 JOIN_INSTALLED=0
 
 # cloudflared
@@ -136,7 +130,7 @@ if ! command -v cloudflared >/dev/null 2>&1 && [ ! -x "$BIN_DIR/cloudflared" ]; 
     case "$ARCH" in
       x86_64)        CF_URL="https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64" ;;
       aarch64|arm64) CF_URL="https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-arm64" ;;
-      *) echo "Unsupported architecture: $ARCH. Skipping common-join — install cloudflared manually: https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/" ;;
+      *) echo "Unsupported architecture: $ARCH. Skipping common-dev-join — install cloudflared manually: https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/" ;;
     esac
     if [ -n "${CF_URL:-}" ]; then
       curl -fsSL "$CF_URL" -o "$BIN_DIR/cloudflared"
@@ -158,10 +152,10 @@ if command -v cloudflared >/dev/null 2>&1 || [ -x "$BIN_DIR/cloudflared" ]; then
   # request and saves that round-trip on a fresh install.
   curl -fsSL "$RAW/join/worker.py" -o "$INSTALL_DIR/worker.py"
   curl -fsSL "$RAW/join/runtime.py" -o "$INSTALL_DIR/runtime.py"
-  # layers.py runs `common join --network` (the decentralised layer network).
+  # layers.py runs `common-dev join --network` (the decentralised layer network).
   curl -fsSL "$RAW/join/layers.py" -o "$INSTALL_DIR/layers.py"
 
-  write_wrapper "$INSTALL_DIR/join.py" "$BIN_DIR/common-join"
+  write_wrapper "$INSTALL_DIR/join.py" "$BIN_DIR/common-dev-join"
   JOIN_INSTALLED=1
 fi
 
@@ -178,31 +172,25 @@ if [ -n "$SHELL_RC" ] && ! grep -qs "$BIN_DIR" "$SHELL_RC" 2>/dev/null; then
 fi
 
 echo ""
-echo "Common v0.5.2 Beta is installed. Open a new terminal, then run:"
+echo "Common-dev v0.5.2 Beta is installed. Open a new terminal, then run:"
 echo ""
 echo "    common-dev join --check  # can this machine join? checks only"
 if [ "$JOIN_INSTALLED" = "1" ]; then
   echo "    common-dev join          # start your background node and tray"
-  echo "    common ask \"...\"     # ask the network (needs join running)"
+  echo "    common-dev ask \"...\"     # ask the network (needs join running)"
   echo ""
   echo "(The first join sets up a private Python environment and downloads"
   echo " only the layers this machine will serve.)"
 else
-  echo "    (common-join was skipped because cloudflared could not be installed."
+  echo "    (common-dev-join was skipped because cloudflared could not be installed."
   echo "     Install it from the URL above and re-run this installer: other"
   echo "     peers reach this machine through a Cloudflare tunnel.)"
 fi
 echo ""
-echo "(common-chat / common-join still work if you already use those names)"
+echo "(common-dev-chat / common-dev-join still work if you already use those names)"
 echo ""
 if [ "${ADDED_TO_RC:-0}" = "1" ]; then
   echo "(Restart your terminal first, or run: export PATH=\"$BIN_DIR:\$PATH\")"
 fi
 
-# Waitlist installers supply a one-use ticket only after this setup completes.
-# Ordinary installs do not enrol or change the behaviour of existing users.
-if [ -n "${COMMON_WAITLIST_TICKET:-}" ]; then
-  if ! "$BIN_DIR/common" --no-update waitlist join; then
-    echo "Common is installed, but registration needs a retry: common waitlist join"
-  fi
-fi
+# Development installers never register with the public waitlist.

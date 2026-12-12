@@ -7,7 +7,7 @@ Copyright (C) 2026 Common AI Inc. Licensed under AGPL-3.0; see LICENSE at
 https://github.com/TheCommonAI/common-network. This program comes with
 ABSOLUTELY NO WARRANTY.
 
-This module replaces Ollama. Before it existed, `common join` refused to run
+This module replaces Ollama. Before it existed, `common-dev join` refused to run
 unless Ollama was already installed, so contributing a machine meant installing
 a second product first -- a ~1GB installer, a daemon with its own updater, and a
 private model store. llama.cpp publishes a 12-20MB `llama-server` binary per
@@ -66,7 +66,7 @@ import urllib.request
 import zipfile
 from pathlib import Path
 
-COMMON_DIR = Path.home() / ".common-network"
+COMMON_DIR = Path.home() / ".common-network-dev"
 RUNTIME_DIR = COMMON_DIR / "runtime"
 MODELS_DIR = COMMON_DIR / "models"
 CACHE_DIR = COMMON_DIR / "cache"
@@ -167,7 +167,7 @@ def parse_ollama_tag(tag: str) -> tuple[str, str, str]:
 def resolve_source(source: str) -> ModelSpec | None:
     """Decode a catalogue `source` into something installable, or None.
 
-    None means "common-join cannot provision this" -- the api: and graph: kinds,
+    None means "common-dev-join cannot provision this" -- the api: and graph: kinds,
     and anything unrecognised. Callers treat it as a plain predicate
     (`is_installable`) except where the spec itself is needed.
     """
@@ -199,7 +199,7 @@ def resolve_source(source: str) -> ModelSpec | None:
 
 
 def is_installable(source: str) -> bool:
-    """Whether common-join can provision this catalogue entry itself."""
+    """Whether common-dev-join can provision this catalogue entry itself."""
     return resolve_source(source) is not None
 
 
@@ -221,7 +221,7 @@ class _Progress:
     On a terminal this is one line rewritten in place. Everywhere else it is
     nothing at all until each 10% mark, and then a single ordinary line -- and
     the distinction is not cosmetic, because the two places this output gets
-    redirected are the ones that matter most: `common join --permanent` sends
+    redirected are the ones that matter most: `common-dev join --permanent` sends
     both streams to join.log on Windows, and launchd and systemd do the same on
     the other two. A progress bar written with carriage returns would fill those
     logs with one enormous line, and a node's log is read afterwards, by someone
@@ -429,7 +429,7 @@ def _unlink(path: Path) -> None:
 
 
 def _get(url: str, accept: str | None = None, timeout: float = 15.0):
-    headers = {"User-Agent": "common-join"}
+    headers = {"User-Agent": "common-dev-join"}
     if accept:
         headers["Accept"] = accept
     return urllib.request.urlopen(urllib.request.Request(url, headers=headers),
@@ -1165,7 +1165,7 @@ def llama_server_argv(binary, gguf, port: int, *,
     `alias` is not cosmetic. Left unset, the `model` field of every completion
     -- and the `id` in the backend's own /v1/models -- is the path to the
     weights, so a caller in another country is handed
-    `/Users/someone/.common-network/models/<sha>/model.gguf` in the reply. The
+    `/Users/someone/.common-network-dev/models/<sha>/model.gguf` in the reply. The
     worker streams the response through untouched and could not rewrite that
     field without parsing the SSE stream, which is exactly what it must not do.
     Naming the alias here, where the string already exists, is the only place it
@@ -1180,7 +1180,7 @@ def llama_server_argv(binary, gguf, port: int, *,
         "-np", str(parallel),
         # The successor to worker.py's `keep_alive` stamp: the process that owns
         # the weights decides when to give them back. 1800s because a node that
-        # has run `common join` has already decided its hardware is for this, and
+        # has run `common-dev join` has already decided its hardware is for this, and
         # the alternative -- Ollama's five-minute default -- meant every idle node
         # was cold, and the first question of the day paid 53-77s for it.
         "--sleep-idle-seconds", str(sleep_idle_seconds),
@@ -1198,7 +1198,7 @@ def llama_server_argv(binary, gguf, port: int, *,
 def main() -> int:
     """Inspect what this module would do, without doing any of it.
 
-    `common join` is a long-running foreground process that provisions several
+    `common-dev join` is a long-running foreground process that provisions several
     gigabytes before it says anything useful, which is a bad place to debug from.
     This is the same code with the side effects left out.
     """

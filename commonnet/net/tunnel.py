@@ -44,7 +44,7 @@ from commonnet.net.protocol import ProtocolError
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 JOIN_DIR = REPO_ROOT / "join"
-DEFAULT_OUT = Path.home() / ".common-network" / "commonnet" / "block-tunnel.json"
+DEFAULT_OUT = Path.home() / ".common-network-dev" / "commonnet" / "block-tunnel.json"
 HEALTH_PATH = "/health"
 SERVER_START_TIMEOUT_SECONDS = 30.0
 HEALTH_CHECK_INTERVAL_SECONDS = 120.0  # quick tunnels can reconnect under a new hostname silently

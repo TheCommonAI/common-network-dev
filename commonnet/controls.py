@@ -22,8 +22,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from commonnet import __version__
 
-DEFAULT_CONFIG = Path.home() / ".common-network" / "service.json"
-DEFAULT_STATUS = Path(os.environ.get("COMMONNET_STATUS_FILE") or Path.home() / ".common-network" / "net" / "status.json")
+DEFAULT_CONFIG = Path.home() / ".common-network-dev" / "service.json"
+DEFAULT_STATUS = Path(os.environ.get("COMMONNET_STATUS_FILE") or Path.home() / ".common-network-dev" / "net" / "status.json")
 FLAGS = {"stage_gib": "--stage-gib", "cpu_threads": "--cpu-threads",
          "compute_percent": "--compute-percent", "bandwidth_mbps": "--bandwidth-mbps"}
 RESOURCE_FLAGS = {*FLAGS.values(), "--memory-gib"}
@@ -33,7 +33,7 @@ def load_config(path):
     config = json.loads(Path(path).read_text())
     argv = config.get("argv")
     if not isinstance(argv, list) or len(argv) < 2 or not all(isinstance(v, str) for v in argv):
-        raise ValueError("The background service configuration has no valid launch command. Run common join --permanent again.")
+        raise ValueError("The background service configuration has no valid launch command. Run common-dev join --permanent again.")
     return config
 
 
@@ -117,16 +117,16 @@ def actionable_error(error):
     """Keep useful node messages; turn implementation exceptions into a next step."""
     text = re.sub(r"\x1b\[[0-9;]*m", "", str(error or "")).strip()
     if not text:
-        return "Run common join --check to check this computer, then try joining again."
+        return "Run common-dev join --check to check this computer, then try joining again."
     if any(part in text for part in ("Traceback (", "returned non-zero exit status", "CalledProcessError", "Command '['")):
-        return "The background node could not restart. Try Apply again; if it still fails, check ~/.common-network/join.log."
+        return "The background node could not restart. Try Apply again; if it still fails, check ~/.common-network-dev/join.log."
     text = " ".join(text.split())
     return text[:380] + ("…" if len(text) > 380 else "")
 
 
 def node_status(path=DEFAULT_STATUS, *, now=None, pid_alive=pid_is_alive):
     """Summarize observed node state without mistaking presence for useful inference."""
-    unavailable = {"state": "stopped", "title": "Node not running", "detail": "The node has not reported a running session. Start it with common join --permanent.", "activity": ""}
+    unavailable = {"state": "stopped", "title": "Node not running", "detail": "The node has not reported a running session. Start it with common-dev join --permanent.", "activity": ""}
     try:
         status = json.loads(Path(path).read_text())
         if not isinstance(status, dict):
@@ -136,11 +136,11 @@ def node_status(path=DEFAULT_STATUS, *, now=None, pid_alive=pid_is_alive):
     phase = status.get("state")
     error = actionable_error(status.get("error")) if status.get("error") else ""
     if phase in ("stopped", "leaving") or not pid_alive(status.get("pid")):
-        return {**unavailable, "detail": error or "The background service may be restarting. If it stays stopped, run common join --check."}
+        return {**unavailable, "detail": error or "The background service may be restarting. If it stays stopped, run common-dev join --check."}
     stamp = status.get("ts")
     current = time.time() if now is None else now
     if type(stamp) not in (int, float) or not math.isfinite(stamp) or not -5 <= current - stamp <= 15:
-        return {"state": "stale", "title": "Node status is out of date", "detail": "The process is running but has stopped reporting status. Wait for recovery, or check ~/.common-network/join.log.", "activity": ""}
+        return {"state": "stale", "title": "Node status is out of date", "detail": "The process is running but has stopped reporting status. Wait for recovery, or check ~/.common-network-dev/join.log.", "activity": ""}
     if phase == "error":
         return {"state": "error", "title": "Node needs attention", "detail": error or actionable_error(None), "activity": ""}
     if phase in ("starting", "loading", "downloading", "moving"):

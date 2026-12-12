@@ -1,13 +1,9 @@
 # Install the Common Network CLI tools (Windows).
 # The Common Network (v0.5.2 Beta).
 #
-#   irm https://commonai.com.au/install.ps1 | iex
+#   irm https://raw.githubusercontent.com/TheCommonAI/common-network-dev/main/install.ps1 | iex
 #
-# (commonai.com.au redirects to this file on GitHub — the repository stays the
-# single source of truth. The long form works too:
-#   irm https://raw.githubusercontent.com/TheCommonAI/common-network-dev/main/install.ps1 | iex )
-#
-# Installs `common` (ask / join / status / …), `common-chat`, and `common-join`,
+# Installs `common-dev` (ask / join / status / …), `common-dev-chat`, and `common-dev-join`,
 # plus cloudflared if it is missing (other peers reach this machine through a
 # Cloudflare quick tunnel). Python is downloaded automatically when needed.
 #
@@ -19,11 +15,11 @@
 $ErrorActionPreference = "Stop"
 
 $Repo = "TheCommonAI/common-network-dev"
-$InstallDir = "$env:USERPROFILE\.common-network"
+$InstallDir = "$env:USERPROFILE\.common-network-dev"
 $BinDir = "$InstallDir\bin"
 $Raw = "https://raw.githubusercontent.com/$Repo/main"
 
-Write-Host "Installing the Common Network (v0.5.2 Beta)..."
+Write-Host "Installing Common-dev (v0.5.2 Beta)..."
 New-Item -ItemType Directory -Force -Path $BinDir | Out-Null
 
 # --- python ---
@@ -83,7 +79,7 @@ if (-not $PythonExe) {
 }
 Write-Host "Using Python: $PythonExe"
 
-# --- common-chat (always) ---
+# --- common-dev-chat (always) ---
 Write-Host "Downloading the chat client..."
 Invoke-WebRequest -Uri "$Raw/chat/chat.py" -OutFile "$InstallDir\chat.py"
 
@@ -91,7 +87,7 @@ $chatWrapper = @"
 @echo off
 "$PythonExe" -u "$InstallDir\chat.py" %*
 "@
-Set-Content -Path "$BinDir\common-chat.cmd" -Value $chatWrapper
+Set-Content -Path "$BinDir\common-dev-chat.cmd" -Value $chatWrapper
 
 # --- common (the unified CLI: ask/join/serve/leave/status/demand/peers/...) ---
 Write-Host "Downloading the common CLI..."
@@ -102,11 +98,9 @@ $commonWrapper = @"
 set PATH=$BinDir;%PATH%
 "$PythonExe" -u "$InstallDir\common.py" %*
 "@
-Set-Content -Path "$BinDir\common.cmd" -Value $commonWrapper
 Set-Content -Path "$BinDir\common-dev.cmd" -Value $commonWrapper
-Set-Content -Path "$BinDir\cmn.cmd" -Value $commonWrapper
 
-# --- common-join (needs cloudflared; fetches its own runtime and weights) ---
+# --- common-dev-join (needs cloudflared; fetches its own runtime and weights) ---
 $joinInstalled = $false
 
 $cloudflared = Get-Command cloudflared -ErrorAction SilentlyContinue
@@ -128,7 +122,7 @@ if ($cloudflared -or (Test-Path "$BinDir\cloudflared.exe")) {
     # request and saves that round-trip on a fresh install.
     Invoke-WebRequest -Uri "$Raw/join/worker.py" -OutFile "$InstallDir\worker.py"
     Invoke-WebRequest -Uri "$Raw/join/runtime.py" -OutFile "$InstallDir\runtime.py"
-    # layers.py runs `common join --network` (the decentralised layer network).
+    # layers.py runs `common-dev join --network` (the decentralised layer network).
     Invoke-WebRequest -Uri "$Raw/join/layers.py" -OutFile "$InstallDir\layers.py"
 
     $joinWrapper = @"
@@ -136,7 +130,7 @@ if ($cloudflared -or (Test-Path "$BinDir\cloudflared.exe")) {
 set PATH=$BinDir;%PATH%
 "$PythonExe" -u "$InstallDir\join.py" %*
 "@
-    Set-Content -Path "$BinDir\common-join.cmd" -Value $joinWrapper
+    Set-Content -Path "$BinDir\common-dev-join.cmd" -Value $joinWrapper
     $joinInstalled = $true
 }
 
@@ -148,27 +142,21 @@ if ($userPath -notlike "*$BinDir*") {
 }
 
 Write-Host ""
-Write-Host "Common v0.5.2 Beta is installed. Open a new terminal, then run:"
+Write-Host "Common-dev v0.5.2 Beta is installed. Open a new terminal, then run:"
 Write-Host ""
 Write-Host "    common-dev join --check  # can this machine join? checks only"
 if ($joinInstalled) {
     Write-Host "    common-dev join          # start your background node and tray"
-    Write-Host "    common ask `"...`"     # ask the network (needs join running)"
+    Write-Host "    common-dev ask `"...`"     # ask the network (needs join running)"
     Write-Host ""
     Write-Host "(The first join sets up a private Python environment and downloads"
     Write-Host " only the layers this machine will serve.)"
 } else {
-    Write-Host "    (common-join was skipped because cloudflared could not be installed."
+    Write-Host "    (common-dev-join was skipped because cloudflared could not be installed."
     Write-Host "     Install it from https://developers.cloudflare.com/cloudflare-one/"
     Write-Host "     connections/connect-networks/downloads/ and re-run this installer:"
     Write-Host "     other peers reach this machine through a Cloudflare tunnel.)"
 }
 Write-Host ""
 
-# A one-use Adelaide ticket is supplied by the website waitlist installer.
-if ($env:COMMON_WAITLIST_TICKET) {
-    & $PythonExe -u "$InstallDir\common.py" --no-update waitlist join
-    if ($LASTEXITCODE -ne 0) {
-        Write-Warning "Common is installed, but registration needs a retry: common waitlist join"
-    }
-}
+# Development installers never register with the public waitlist.

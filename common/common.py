@@ -8,27 +8,27 @@ https://github.com/TheCommonAI/common-network-dev. This program comes with
 ABSOLUTELY NO WARRANTY.
 
 Usage:
-    common                         interactive session (type a question, or a /command)
-    common join                    serve a slice of Nanbeige4.3-33B (default)
-    common join --foreground       optional terminal session; Ctrl+C stops it
-    common join --check            can this machine join? checks only, installs nothing
-    common join --model bonsai-8b  serve a different layer-network model
-    common join --7                join the seven-node Qwen3.5-122B-A10B preset (--1 through --7)
-    common ask "<prompt>"          ask the network (needs `common join` running here)
-    common                         then type /benchmark to send ten measured prompts in sequence
-    common peers                   who else is on the network right now
-    common status                  this node: health, layers, requests served
-    common waitlist join           register this installation for the Adelaide launch
-    common waitlist                show progress towards 40 installations
-    common waitlist --watch        wait for the Adelaide launch to open
-    common leave                   take this machine off the network
-    common privacy                 what the network keeps, and what it doesn't
-    common report [note]           an answer was bad: send the evidence (only after you approve it)
-    common update                  check for and install CLI updates
-    common help                    this text
+    common-dev                         interactive session (type a question, or a /command)
+    common-dev join                    serve a slice of Nanbeige4.3-33B (default)
+    common-dev join --foreground       optional terminal session; Ctrl+C stops it
+    common-dev join --check            can this machine join? checks only, installs nothing
+    common-dev join --model bonsai-8b  serve a different layer-network model
+    common-dev join --7                join the seven-node Qwen3.5-122B-A10B preset (--1 through --7)
+    common-dev ask "<prompt>"          ask the network (needs `common-dev join` running here)
+    common-dev                         then type /benchmark to send ten measured prompts in sequence
+    common-dev peers                   who else is on the network right now
+    common-dev status                  this node: health, layers, requests served
+    common-dev waitlist join           show that the dev waitlist is disabled
+    common-dev waitlist                show that the dev waitlist is disabled
+    common-dev waitlist --watch        show that the dev waitlist is disabled
+    common-dev leave                   take this machine off the network
+    common-dev privacy                 what the network keeps, and what it doesn't
+    common-dev report [note]           an answer was bad: send the evidence (only after you approve it)
+    common-dev update                  check for and install CLI updates
+    common-dev help                    this text
 
-`common join` runs in the background by default; use `--foreground` for a terminal session. `common ask` talks to that node's
-local API at http://127.0.0.1:11440/v1, so a machine needs join running before
+`common-dev join` runs in the background by default; use `--foreground` for a terminal session. `common-dev ask` talks to that node's
+local API at http://127.0.0.1:11441/v1, so a machine needs join running before
 it can ask. Greedy asks (`temperature` 0, the default) use Common Flash
 speculative decoding on supported models. The optional Qwen3.5 network uses a
 matching-family drafter when every peer supports recurrent-state rollback.
@@ -93,7 +93,7 @@ except ImportError:  # pragma: no cover - Windows
 # --- Identity ---------------------------------------------------------------
 # join.py owns writing/clearing this file (it runs the actual registration).
 # This CLI only reads it.
-IDENTITY_PATH = Path.home() / ".common-network" / "identity.json"
+IDENTITY_PATH = Path.home() / ".common-network-dev" / "identity.json"
 
 VERSION = "0.5.2"
 RELEASE = "The Common Network"
@@ -101,7 +101,7 @@ DEFAULT_GATEWAY = "https://gateway-production-b820.up.railway.app"
 REPO = "TheCommonAI/common-network-dev"
 UPDATE_URL = f"https://raw.githubusercontent.com/{REPO}/main/common/common.py"
 JOIN_SCRIPT_URL = f"https://raw.githubusercontent.com/{REPO}/main/join/join.py"
-INSTALL_DIR = Path.home() / ".common-network"
+INSTALL_DIR = Path.home() / ".common-network-dev"
 
 # The model backend a machine serves from. join.py binds llama-server to this
 # port on 127.0.0.1 (`--host 127.0.0.1`), and worker.py sits in front of it on
@@ -124,7 +124,7 @@ LLAMA_URL = f"http://127.0.0.1:{LLAMA_PORT}"
 # Which program is speaking, reported to the gateway as X-Common-Client.
 #
 # The desktop app and this CLI share the gateway, the endpoints and the same
-# ~/.common-network/identity.json on purpose -- one machine is one node however
+# ~/.common-network-dev/identity.json on purpose -- one machine is one node however
 # it joined -- so the program that spoke for a machine is otherwise invisible in
 # the gateway's records. The gateway stores this string on registration
 # (`nodes.client`, migration 008) so it can answer "how much of the network is
@@ -143,7 +143,7 @@ CLIENT = f"common-cli/{VERSION}"
 # the reason the number is large at all: a 7B model on a donated laptop takes
 # ~57s to load before it emits its first token.
 #
-# `common test` and gateway/tests/test_timeouts.py both read this name.
+# `common-dev test` and gateway/tests/test_timeouts.py both read this name.
 REQUEST_TIMEOUT_SECONDS = 240
 
 
@@ -182,7 +182,7 @@ def gateway_headers(extra: dict | None = None) -> dict:
 # and listing them forever makes the network look larger than it is, which is
 # the one thing a contribution ledger must never do.
 #
-# Hidden, not deleted: `common peers --all` still shows every row the gateway
+# Hidden, not deleted: `common-dev peers --all` still shows every row the gateway
 # holds, and the row itself is the gateway's to keep or prune.
 PEER_GRACE_SECONDS = 24 * 60 * 60
 
@@ -230,11 +230,11 @@ def _force_utf8_output() -> None:
     This file is where that hurt most, because two of the things it runs on
     Windows read a subprocess's redirected output:
 
-      - `common leave` runs join.py with capture_output=True and greps the
+      - `common-dev leave` runs join.py with capture_output=True and greps the
         result for "Removed". The child was killed by the UnicodeEncodeError
         printing the ✓, so the message was never written and the check could
         never pass.
-      - `common join --permanent` installs a scheduled task that sends both
+      - `common-dev join --permanent` installs a scheduled task that sends both
         streams to join.log, so the node died printing its own banner -- before
         it ever reached the model install.
 
@@ -397,7 +397,7 @@ def _waitlist_request(method: str, suffix: str = "", body: dict | None = None) -
     except urllib.error.HTTPError as error:
         if error.code == 403:
             raise WaitlistError("Couldn’t confirm your launch area. Check your local connection and try again.") from None
-        raise WaitlistError("The waitlist is temporarily unavailable. Try `common waitlist join` again shortly.") from None
+        raise WaitlistError("The waitlist is temporarily unavailable. Try `common-dev waitlist join` again shortly.") from None
     except (OSError, ValueError, urllib.error.URLError):
         raise WaitlistError("Couldn’t reach the waitlist. Your installation is kept; try again when you’re online.") from None
     if not isinstance(answer, dict):
@@ -439,10 +439,10 @@ def _register_waitlist(ticket: str | None = None) -> dict:
     if ticket is None:
         ticket = _waitlist_request("GET", "/ticket").get("ticket")
     if not isinstance(ticket, str) or not re.fullmatch(r"[a-f0-9]{64}", ticket):
-        raise WaitlistError("Couldn’t obtain an install ticket. Try `common waitlist join` again.")
+        raise WaitlistError("Couldn’t obtain an install ticket. Try `common-dev waitlist join` again.")
     result = _waitlist_request("POST", body={"installationId": installation_id, "ticket": ticket})
     if result.get("ok") is not True:
-        raise WaitlistError("Your installation could not be counted. Try `common waitlist join` again.")
+        raise WaitlistError("Your installation could not be counted. Try `common-dev waitlist join` again.")
     # Use the validated status endpoint rather than trusting an arbitrary POST
     # response to unlock the network. Never save the one-use ticket.
     _save_waitlist_state(registered=True, region=result.get("region", "adelaide"), area=result.get("area", "Adelaide"))
@@ -467,33 +467,8 @@ def _print_waitlist_welcome(status: dict, as_json: bool = False) -> None:
 
 
 def _waitlist_join_ready(as_json: bool = False, *, defer_launch: bool = False) -> bool:
-    """Normal join enrols eligible Adelaide installations without a second command."""
-    if not _waitlist_enrolled():
-        try:
-            status = _waitlist_status()
-        except WaitlistError as error:
-            # An unknown location must not accidentally bypass the Adelaide launch.
-            if as_json:
-                print(json.dumps({"waitlist": "adelaide", "error": str(error)}))
-            else:
-                print(str(error), file=sys.stderr)
-            return False
-        if status.get("eligible") is not True:
-            message = "Couldn’t determine your launch area. Connect locally and run common join again."
-            print(json.dumps({"error": message}) if as_json else message)
-            return False
-        try:
-            status = _register_waitlist()
-            _print_waitlist_welcome(status, as_json)
-            return defer_launch or status["open"]
-        except (WaitlistError, OSError) as error:
-            if as_json:
-                print(json.dumps({"waitlist": "adelaide", "error": str(error)}))
-            else:
-                print(str(error), file=sys.stderr)
-            return False
-    # Install the persistent service now; its worker waits before loading models.
-    return True if defer_launch else _waitlist_ready(as_json)
+    """Dev joins never enrol or contact the public waitlist."""
+    return True
 
 
 def _print_waitlist(status: dict, as_json: bool = False) -> None:
@@ -504,10 +479,10 @@ def _print_waitlist(status: dict, as_json: bool = False) -> None:
         return
     print(paper(f"{result['area']} Waitlist", bold=True))
     print(f"  {result['installations']} / {WAITLIST_TARGET} installations")
-    print(dim("  The network is open. Run `common join`." if result["open"]
+    print(dim("  The network is open. Run `common-dev join`." if result["open"]
               else "  Installed and waiting. The network opens at 40."))
     if not _waitlist_enrolled():
-        print(dim("  Run `common waitlist join` to count this installation."))
+        print(dim("  Run `common-dev waitlist join` to count this installation."))
 
 
 def _waitlist_ready(as_json: bool = False) -> bool:
@@ -516,30 +491,11 @@ def _waitlist_ready(as_json: bool = False) -> bool:
 
 
 def cmd_waitlist(rest: list[str], as_json: bool = False) -> None:
-    parser = argparse.ArgumentParser(prog="common waitlist")
-    parser.add_argument("action", nargs="?", choices=["join"], help="count this installed CLI once")
-    parser.add_argument("--watch", action="store_true", help="refresh every 15 seconds until launch")
-    parser.add_argument("--json", action="store_true")
-    options = parser.parse_args(rest)
-    try:
-        if options.action == "join":
-            status = _register_waitlist(os.environ.pop("COMMON_WAITLIST_TICKET", None))
-            _print_waitlist_welcome(status, as_json or options.json)
-        else:
-            status = _waitlist_status()
-            _print_waitlist(status, as_json or options.json)
-        while options.watch and not status["open"]:
-            time.sleep(15)
-            status = _waitlist_status()
-            _print_waitlist(status, as_json or options.json)
-    except KeyboardInterrupt:
-        return
-    except (WaitlistError, OSError) as error:
-        if as_json or options.json:
-            print(json.dumps({"waitlist": "adelaide", "error": str(error)}))
-        else:
-            print(str(error), file=sys.stderr)
-        raise SystemExit(2)
+    """Development installs never enrol in the public launch."""
+    if as_json or "--json" in rest:
+        print(json.dumps({"waitlist": "disabled", "open": True, "registered": False}))
+    else:
+        print("Common-dev is exempt from the public waitlist. Run common-dev join.")
 
 
 # --- Self-update (same pattern as join.py/chat.py) ---------------------------
@@ -548,7 +504,7 @@ def _in_git_work_tree(path: str) -> bool:
     """Is this file inside a git working tree?
 
     Two copies of this file exist in the world and they need opposite treatment.
-    An *installed* copy lives under ~/.common-network and nobody edits it: the
+    An *installed* copy lives under ~/.common-network-dev and nobody edits it: the
     update channel exists precisely to keep it current. A *checkout* is somebody's
     work in progress, and overwriting it destroys whatever they were doing.
 
@@ -709,7 +665,7 @@ def cmd_update(force: bool = False) -> None:
     label = _bundle_label(bundle)
     if changed:
         print(blue("✓") + f" Updated launcher ({label}): " + ", ".join(changed))
-        print(dim("Run `common join` again to use the update. Running nodes keep their current code."))
+        print(dim("Run `common-dev join` again to use the update. Running nodes keep their current code."))
     else:
         print(blue("✓") + f" Launcher already up to date ({label})")
 
@@ -754,7 +710,7 @@ def contributor_headers(gateway: str | None = None) -> dict:
 # answer is wrong there has been no way to say so that anyone could act on --
 # retrying and hoping was the whole remedy.
 #
-# `common report` closes that loop. It attaches the exchange the user just had,
+# `common-dev report` closes that loop. It attaches the exchange the user just had,
 # shows them exactly what will leave and which gateway will receive it, and only
 # then saves and sends it. `common reports` is the ledger of what was saved.
 #
@@ -816,8 +772,8 @@ ROUTING_WIRE_NUMBERS = ("score", "candidates", "margin_over_runner_up",
 ROUTING_WIRE_STRINGS = ("node", "topology", "aggregator")
 
 # Report flags, and the note. `rest` is argparse.REMAINDER, so everything typed
-# after the verb arrives unparsed -- that is what makes `common ask "what does
-# --all do?"` work, and what makes `common report "it said Sydney" --reason
+# after the verb arrives unparsed -- that is what makes `common-dev ask "what does
+# --all do?"` work, and what makes `common-dev report "it said Sydney" --reason
 # wrong` arrive as four tokens rather than two flags.
 REPORT_VALUE_FLAGS = {"--reason": "reason", "--category": "category",
                       "--rating": "rating", "--contact": "contact"}
@@ -897,7 +853,7 @@ def _write_exchange_stash(payload: dict) -> None:
     """Remember the exchange just made, so it can be reported afterwards.
 
     Never raises, and never prints to stdout: this runs at the end of every
-    `common ask`, and the caller may be parsing stdout as JSON (`common ask
+    `common-dev ask`, and the caller may be parsing stdout as JSON (`common-dev ask
     --json`). A failed write costs a report, not an answer.
     """
     record = {"schema": REPORT_SCHEMA, "created_at": _iso(_now()),
@@ -1041,12 +997,12 @@ def _fmt_age(seconds: float) -> str:
 
 
 def _parse_report_flags(rest: list[str]) -> tuple[str, dict, str | None]:
-    """Split `common report`'s arguments into (note, options, error).
+    """Split `common-dev report`'s arguments into (note, options, error).
 
     Flags are picked out by whole-token match, `--flag=value` included, and the
-    leftovers are joined back into the note. The cost is the one `common peers`
+    leftovers are joined back into the note. The cost is the one `common-dev peers`
     already lives with: a literal `--reason` *inside* a note has to be quoted
-    (`common report "I typed --reason"`), or it is read as the flag. Nothing
+    (`common-dev report "I typed --reason"`), or it is read as the flag. Nothing
     here can tell the two apart, and guessing which one the user meant would be
     worse than the rule.
     """
@@ -1077,7 +1033,7 @@ def _parse_report_flags(rest: list[str]) -> tuple[str, dict, str | None]:
 def _merge_report_options(opts: dict, args) -> dict:
     """Union the flags found after the verb with the ones argparse parsed.
 
-    Both positions have to work. `common report "x" --reason wrong` is how it
+    Both positions have to work. `common-dev report "x" --reason wrong` is how it
     reads to type, and `common --reason wrong report "x"` is what argparse can
     actually parse -- REMAINDER means only one of them reaches the parser. The
     token after the verb wins, being nearer to what the user was saying.
@@ -1416,7 +1372,7 @@ def cmd_report(gateway: str, as_json: bool, rest: list[str], args) -> None:
     stash = _read_last_exchange()
     if stash is None:
         _report_fail(as_json, "nothing to report",
-                     "a report is about an answer — ask a question first: common ask \"...\"")
+                     "a report is about an answer — ask a question first: common-dev ask \"...\"")
     if stash.get("local"):
         _report_fail(as_json, "that answer never left this machine",
                      "--local asks a model on this machine, so there is no network "
@@ -1428,7 +1384,7 @@ def cmd_report(gateway: str, as_json: bool, rest: list[str], args) -> None:
     if not note.strip() and not opts.get("reason"):
         _report_fail(as_json, "nothing to say",
                      "give a reason (--reason made-up, wrong, off-topic, truncated, "
-                     "refused, format, slow, other) or a note: common report \"it said Sydney\"")
+                     "refused, format, slow, other) or a note: common-dev report \"it said Sydney\"")
 
     record = _build_report(stash, note, opts, gateway)
     print(_report_preview(record), file=sys.stderr if as_json else sys.stdout)
@@ -1543,7 +1499,7 @@ def cmd_reports(gateway: str, as_json: bool, rest: list[str], args) -> None:
 
     if not records:
         print(dim("no reports saved on this machine."))
-        print(comment("report a bad answer with: common report \"what was wrong\""))
+        print(comment("report a bad answer with: common-dev report \"what was wrong\""))
         return
 
     print()
@@ -1571,13 +1527,13 @@ def cmd_reports(gateway: str, as_json: bool, rest: list[str], args) -> None:
 # --- The layer network ------------------------------------------------------
 #
 # `ask`, `status`, `peers`, `recommend`, `leave` used to talk to the gateway. The
-# layer network has no gateway: a machine running `common join --network --api`
+# layer network has no gateway: a machine running `common-dev join --network --api`
 # writes a status file (commonnet/node.py) and serves an OpenAI-compatible chat
 # API on loopback, and the mesh of peers is public and signed. These verbs read
 # those. Nothing here contacts the gateway. COMMON_LEGACY_GATEWAY=1 (or --legacy)
 # keeps the old behaviour of every verb below for anyone who still needs it.
 
-LAYER_API_PORT = 11440
+LAYER_API_PORT = 11441
 LAYER_MESH_FRESH_SECONDS = 60       # a peer record older than this is not live
 LAYER_LEAVE_WAIT_SECONDS = 20
 LAYER_SEEDS_URL = f"https://raw.githubusercontent.com/{REPO}/main/commonnet/networks/seeds.json"
@@ -1699,17 +1655,17 @@ def _say_no_local_peer(health: str, status: dict | None) -> None:
         if health == "downloading" and download.get("total"):
             extra = f" ({100 * download.get('bytes', 0) // download['total']}%)"
         print(red(f"✗ your peer is still getting ready: {health}{extra}."), file=sys.stderr)
-        print(dim("  → try again in a moment, or watch it with:  common status"), file=sys.stderr)
+        print(dim("  → try again in a moment, or watch it with:  common-dev status"), file=sys.stderr)
     elif health == "up":
         print(red("✗ your peer is running without the chat API."), file=sys.stderr)
-        print(dim("  → restart it with:  common join --network --api"), file=sys.stderr)
+        print(dim("  → restart it with:  common-dev join --network --api"), file=sys.stderr)
     elif health == "crashed":
         print(red("✗ your peer stopped unexpectedly."), file=sys.stderr)
-        print(dim("  → start it again:  common join --network --api"), file=sys.stderr)
+        print(dim("  → start it again:  common-dev join --network --api"), file=sys.stderr)
     else:
         print(red("✗ no peer is running on this machine."), file=sys.stderr)
-        print(dim("  → join the network and open the chat API:  common join --network --api"), file=sys.stderr)
-        print(dim("  → or ask the model on this machine:        common ask \"...\" --local"), file=sys.stderr)
+        print(dim("  → join the network and open the chat API:  common-dev join --network --api"), file=sys.stderr)
+        print(dim("  → or ask the model on this machine:        common-dev ask \"...\" --local"), file=sys.stderr)
 
 
 def _speculation_line(base: str, verbose: bool) -> str | None:
@@ -1938,10 +1894,10 @@ def cmd_status(gateway: str, as_json: bool) -> None:
     if not here:
         if health == "crashed":
             print(red("your peer stopped unexpectedly."))
-            print(dim("  → start it again:  common join --network --api"))
+            print(dim("  → start it again:  common-dev join --network --api"))
         else:
             print(dim("this machine is not on the layer network."))
-            print(dim("  → common join --network --api"))
+            print(dim("  → common-dev join --network --api"))
         if snap:
             print()
             _print_coverage(snap)
@@ -1955,7 +1911,7 @@ def cmd_status(gateway: str, as_json: bool) -> None:
         print(dim(f"downloading     {100 * download.get('bytes', 0) // download['total']}%"))
     if snap.get("url"):
         print(dim(f"address         {snap['url']}"))
-        print(dim(f"friends can join through you:  common join --network {snap['url']}"))
+        print(dim(f"friends can join through you:  common-dev join --network {snap['url']}"))
     api = snap.get("api")
     if api:
         print(dim(f"chat API        127.0.0.1:{api.get('port')}  ({'ready' if api.get('ready') else 'loading'})"))
@@ -1987,11 +1943,11 @@ def cmd_peers(gateway: str, as_json: bool, show_all: bool = False) -> None:
         return
     if snap is None:
         print(dim("no peers reachable: no peer here and no seed answered."))
-        print(dim("  → common join --network --api"))
+        print(dim("  → common-dev join --network --api"))
         return
     if not shown:
         print(dim("nothing answering right now."))
-        print(dim("  → common join --network --api"))
+        print(dim("  → common-dev join --network --api"))
         return
     print(dim(f"{len(shown)} peer(s)   ·   {len(live)} answering\n"))
     for p in shown:
@@ -2003,7 +1959,7 @@ def cmd_peers(gateway: str, as_json: bool, show_all: bool = False) -> None:
     if not show_all and len(peers) > len(live):
         print()
         print(comment(f"{len(peers) - len(live)} more not serving (loading, leaving, or silent)."))
-        print(dim("  → common peers --all"))
+        print(dim("  → common-dev peers --all"))
 
 
 def cmd_recommend(gateway: str, as_json: bool, machines: int, ram_gb: float) -> None:
@@ -2019,13 +1975,13 @@ def cmd_recommend(gateway: str, as_json: bool, machines: int, ram_gb: float) -> 
         return
     if not ranked:
         print(dim("can't see the network right now, so there is nothing to recommend."))
-        print(dim("  → common join --network    (it picks the layers the network needs most)"))
+        print(dim("  → common-dev join --network    (it picks the layers the network needs most)"))
         return
     print(dim("the thinnest parts of the model right now\n"))
     for (a, b), n in ranked[:max(1, machines)]:
         print(f"  layers {a}–{b}   {paper(_stage_bar(n))}   {dim(str(n) + ' peer(s)')}")
     print()
-    print(comment("you don't pick: `common join --network` takes the part the network needs most that fits your memory."))
+    print(comment("you don't pick: `common-dev join --network` takes the part the network needs most that fits your memory."))
 
 
 def cmd_demand(gateway: str, as_json: bool) -> None:
@@ -2047,7 +2003,7 @@ def cmd_contrib(gateway: str, as_json: bool) -> None:
         print(json.dumps({"requests_served": None, "ok": None}))
         return
     print(dim("the layer network doesn't count requests: nothing central sees who asked what."))
-    print(dim("  → what your peer is doing now:  common status"))
+    print(dim("  → what your peer is doing now:  common-dev status"))
 
 
 def _stop_layer_peer() -> bool:
@@ -2109,7 +2065,7 @@ def _cmd_ask_gateway(gateway: str, question: str, region: str | None, model: str
         if not match:
             print(red(f"✗ no healthy node is currently serving '{model}'."), file=sys.stderr)
             print(comment("refusing rather than silently rerouting to a different model."), file=sys.stderr)
-            print(dim("  → see what's available:   common peers"), file=sys.stderr)
+            print(dim("  → see what's available:   common-dev peers"), file=sys.stderr)
             sys.exit(1)
         node_override = match["name"]
 
@@ -2138,16 +2094,16 @@ def _cmd_ask_gateway(gateway: str, question: str, region: str | None, model: str
         print(comment(f"{e.code}: {detail}"), file=sys.stderr)
         if e.code == 401:
             print(comment("this gateway answers its contributors — join a machine first:"), file=sys.stderr)
-            print(dim("  → common join            (donate this machine, then ask from it)"), file=sys.stderr)
-            print(dim("  → common ask \"...\" --local  (ask the model on this machine)"), file=sys.stderr)
+            print(dim("  → common-dev join            (donate this machine, then ask from it)"), file=sys.stderr)
+            print(dim("  → common-dev ask \"...\" --local  (ask the model on this machine)"), file=sys.stderr)
         if e.code == 429:
             print(comment("you're asking faster than a contributor's machine can serve — wait a moment and retry."), file=sys.stderr)
         sys.exit(1)
     except urllib.error.URLError as e:
         print(red("✗ can't reach the network."), file=sys.stderr)
         print(comment("you're offline, or no peers are up in your region."), file=sys.stderr)
-        print(dim(f"  → retry:            common ask \"{question}\" --retry"), file=sys.stderr)
-        print(dim("  → run local only:   common ask \"...\" --local"), file=sys.stderr)
+        print(dim(f"  → retry:            common-dev ask \"{question}\" --retry"), file=sys.stderr)
+        print(dim("  → run local only:   common-dev ask \"...\" --local"), file=sys.stderr)
         sys.exit(1)
 
     # Three separate clocks, because conflating them is how "routed in 54346ms"
@@ -2310,8 +2266,8 @@ def _cmd_ask_gateway(gateway: str, question: str, region: str | None, model: str
 
     latency_ms = int((time.monotonic() - start) * 1000)
 
-    # Stash the exchange for `common report`. Deliberately *before* the `--json`
-    # branch below: the desktop app runs `common ask --json` for every question,
+    # Stash the exchange for `common-dev report`. Deliberately *before* the `--json`
+    # branch below: the desktop app runs `common-dev ask --json` for every question,
     # so a stash that only happened on the human path would mean the app could
     # never report anything. The write is swallowed and prints to stderr only,
     # because stdout is that branch's JSON and a stray line corrupts it.
@@ -2443,8 +2399,8 @@ def _ask_local(question: str, model: str | None, as_json: bool, quiet: bool) -> 
         listing = http_json("GET", f"{LLAMA_URL}/v1/models", timeout=5, client=False)
     except (urllib.error.URLError, socket.timeout):
         print(red("✗ this machine isn't serving a model."), file=sys.stderr)
-        print(comment("a model is up only while `common serve` or `common join` is running."), file=sys.stderr)
-        print(dim("  → start serving:   common serve"), file=sys.stderr)
+        print(comment("a model is up only while `common-dev serve` or `common-dev join` is running."), file=sys.stderr)
+        print(dim("  → start serving:   common-dev serve"), file=sys.stderr)
         sys.exit(1)
     names = [m["id"] for m in listing.get("data", []) if m.get("id")]
     if not names:
@@ -2458,7 +2414,7 @@ def _ask_local(question: str, model: str | None, as_json: bool, quiet: bool) -> 
     # Streamed, not buffered. This used to send stream=False and print the
     # finished answer in one go, which on a 16GB laptop meant a blank screen
     # for the entire generation -- and this is the path `ask` *recommends* when
-    # the network can't be reached ("run local only: common ask --local"), so
+    # the network can't be reached ("run local only: common-dev ask --local"), so
     # the slowest route through the tool was also the silent one. The backend
     # streams SSE natively; there was never a reason to wait for the last token
     # before showing the first.
@@ -2518,10 +2474,10 @@ def _ask_local(question: str, model: str | None, as_json: bool, quiet: bool) -> 
     total_ms = int((time.monotonic() - start) * 1000)
     # Overwrite the stash rather than leave the previous network exchange
     # sitting there. `last-exchange.json` has to describe the *last* ask or it
-    # is a trap: `common ask --local "..."` followed by `common report` would
+    # is a trap: `common-dev ask --local "..."` followed by `common-dev report` would
     # otherwise offer to send a question from ten minutes ago that has nothing
     # to do with what the user is looking at. The tombstone is what lets
-    # `common report` refuse with the real reason instead of guessing.
+    # `common-dev report` refuse with the real reason instead of guessing.
     answer_text, answer_truncated = _truncate_bytes(answer, ANSWER_MAX_BYTES)
     _write_exchange_stash({
         "local": True,
@@ -2589,7 +2545,7 @@ def _cmd_recommend_gateway(gateway: str, as_json: bool, machines: int, ram_gb: f
             role = entry["role"]
             badge = paper(" aggregator ", bold=True) if role == "aggregator" else blue(f" {role} ")
             print(f"  {entry['machine']:>3}.  {blue(entry['display_name'], bold=True)}  {badge}")
-            print(dim(f"        common join --model {entry['catalogue_id']}"))
+            print(dim(f"        common-dev join --model {entry['catalogue_id']}"))
             print(comment(f"        {entry['reason']}"))
             print()
         lanes = plan["distinct_specialist_lanes"]
@@ -2631,7 +2587,7 @@ def _cmd_recommend_gateway(gateway: str, as_json: bool, machines: int, ram_gb: f
         print(dim(f"     {gap['demand']} recent request(s)  ·  {gap['coverage']} node(s) serving it"))
         verified = paper("  ✓ verified in lane") if rec["verified_in_lane"] else ""
         print(f"     → {rec['display_name']}{verified}")
-        print(dim(f"       common join --model {rec['catalogue_id']}   ({rec['min_ram_gb']}GB+)"))
+        print(dim(f"       common-dev join --model {rec['catalogue_id']}   ({rec['min_ram_gb']}GB+)"))
         print()
 
     if not shown:
@@ -2719,14 +2675,14 @@ def _cmd_peers_gateway(gateway: str, as_json: bool, show_all: bool = False) -> N
 
     if not nodes:
         print(dim("no peers reachable yet."))
-        print(dim("  → common join"))
+        print(dim("  → common-dev join"))
         return
 
     shown = live + down + (gone if show_all else [])
     if not shown:
         print(dim(f"nothing answering right now   ·   {len(gone)} machine(s) have left\n"))
         print(comment("the network is only the machines people lend it."))
-        print(dim("  → common join"))
+        print(dim("  → common-dev join"))
         return
 
     header = f"{len(shown)} peer(s)   ·   {len(live)} answering"
@@ -2752,7 +2708,7 @@ def _cmd_peers_gateway(gateway: str, as_json: bool, show_all: bool = False) -> N
     if gone and not show_all:
         print()
         print(comment(f"{len(gone)} machine(s) hidden — gone over a day, or never answered."))
-        print(dim("  → common peers --all"))
+        print(dim("  → common-dev peers --all"))
 
 
 def _cmd_demand_gateway(gateway: str, as_json: bool) -> None:
@@ -2793,7 +2749,7 @@ def _cmd_demand_gateway(gateway: str, as_json: bool) -> None:
     if forming:
         print(f"a cloud is forming in {red(forming[0])}.")
         print(comment("no node serves it well yet. join a machine into this gap:"))
-        print(dim(f"  → common join --auto"))
+        print(dim(f"  → common-dev join --auto"))
 
 
 def _cmd_status_gateway(gateway: str, as_json: bool) -> None:
@@ -2803,7 +2759,7 @@ def _cmd_status_gateway(gateway: str, as_json: bool) -> None:
             print(json.dumps({"joined": False}))
             return
         print(dim("not currently on the commons."))
-        print(dim("  → common join"))
+        print(dim("  → common-dev join"))
         return
 
     try:
@@ -2833,7 +2789,7 @@ def cmd_privacy(as_json: bool) -> None:
     """What the network keeps. Said once, on request, instead of after
     every answer -- a notice repeated forever stops being read."""
     facts = {
-        "request_text": "not stored, unless you report that answer (common report)",
+        "request_text": "not stored, unless you report that answer (common-dev report)",
         "request_embedding": "stored, for demand analytics (which domains are underserved)",
         "recorded_per_request": ["which node answered", "score", "latency", "success"],
         "reported_answer": "the question, the answer and the routing you chose to attach, kept for 90 days",
@@ -2853,7 +2809,7 @@ def cmd_privacy(as_json: bool) -> None:
     print("  " + dim("per request") + "          which node answered, score,")
     print("  " + " " * 21 + "latency, whether it worked")
     print("  " + dim("a reported answer") + "    the question, the answer and the routing")
-    print("  " + " " * 21 + "you chose to attach — see " + paper("common report"))
+    print("  " + " " * 21 + "you chose to attach — see " + paper("common-dev report"))
     print()
     print(dim("  The registry is public by design: node names, operators,"))
     print(dim("  endpoint URLs and models are visible to anyone. That is the"))
@@ -2869,7 +2825,7 @@ def cmd_privacy(as_json: bool) -> None:
     print(dim("  Reporting an answer shows it to a second reader: whoever"))
     print(dim("  runs the gateway. That is the point of a report — somebody"))
     print(dim("  has to be able to look at why the answer was bad — but it is"))
-    print(dim("  a second reader, so " + paper("common report") + " always shows you the"))
+    print(dim("  a second reader, so " + paper("common-dev report") + " always shows you the"))
     print(dim("  exact question and answer first and asks before sending."))
     print()
     print(dim("  Full detail: SECURITY.md in the repository."))
@@ -2883,7 +2839,7 @@ def cmd_whoami(as_json: bool) -> None:
             print(json.dumps(None))
             return
         print(dim("no identity yet. join the network first:"))
-        print(dim("  → common join"))
+        print(dim("  → common-dev join"))
         return
     if as_json:
         print(json.dumps(identity))
@@ -2900,7 +2856,7 @@ def _cmd_contrib_gateway(gateway: str, as_json: bool) -> None:
     identity = read_identity()
     if not identity:
         print(dim("not currently on the commons."))
-        print(dim("  → common join"))
+        print(dim("  → common-dev join"))
         return
     decisions = http_json("GET", f"{gateway}/decisions/recent?limit=500")
     served = [d for d in decisions if d.get("chosen_node") == identity.get("node_id")]
@@ -2933,10 +2889,10 @@ def cmd_config(as_json: bool, args: argparse.Namespace) -> None:
     print()
     print(dim("what the network retains, in words:"))
     print(comment("every request's embedding + which node answered + latency, for"))
-    print(comment("demand analytics (see `common demand`). no raw question text,"))
+    print(comment("demand analytics (see `common-dev demand`). no raw question text,"))
     print(comment("no account, no telemetry beyond that. nothing sent home beyond"))
     print(comment("what's needed to route your request and log that decision —"))
-    print(comment("with one exception you control: `common report` sends the"))
+    print(comment("with one exception you control: `common-dev report` sends the"))
     print(comment("question and answer of an answer you call bad, and only after"))
     print(comment("showing you exactly what would go."))
 
@@ -2954,7 +2910,7 @@ def _cmd_leave_legacy(gateway: str) -> None:
             return
     if identity:
         print(dim("no background service found, and no foreground session this command can reach."))
-        print(comment(f"if `common join` is running in another terminal, press Ctrl+C there to leave."))
+        print(comment(f"if `common-dev join` is running in another terminal, press Ctrl+C there to leave."))
     else:
         print(dim("not currently on the commons."))
 
@@ -3036,13 +2992,13 @@ def cmd_join_or_serve(verb: str, gateway: str, args: argparse.Namespace, extra_m
 
 
 # --- Test --------------------------------------------------------------------
-# `common test` is a *network* measurement, not a quality benchmark -- bench/
+# `common-dev test` is a *network* measurement, not a quality benchmark -- bench/
 # owns scoring against real datasets (GSM8K/HumanEval/MMLU). This answers the
 # three questions you need answered while standing in a room with several
 # machines: is every node actually reachable, how fast is each one, and does
 # routing land each domain on a node that claims that domain.
 #
-# Stdlib only, like the rest of this file, so it runs anywhere `common` does.
+# Stdlib only, like the rest of this file, so it runs anywhere `common-dev` does.
 # Every machine can run it independently -- results carry the client identity,
 # so merging the JSONL from each PC gives you each one's view of the network.
 
@@ -3274,7 +3230,7 @@ def cmd_test(gateway: str, args: argparse.Namespace) -> None:
     healthy = [n for n in nodes if n["healthy"]]
     if not healthy:
         print(red("✗ no healthy nodes to test."), file=sys.stderr)
-        print(dim("  → put this machine on the commons:   common join"), file=sys.stderr)
+        print(dim("  → put this machine on the commons:   common-dev join"), file=sys.stderr)
         sys.exit(1)
 
     tags_by_name = {n["name"]: (n.get("domain_tags") or []) for n in nodes}
@@ -3479,10 +3435,10 @@ def cmd_test(gateway: str, args: argparse.Namespace) -> None:
 
 def _parse_test_flags(args: argparse.Namespace) -> argparse.Namespace:
     """The top-level parser puts everything after the verb into `rest`
-    (argparse.REMAINDER), so `common test --full` never reaches it -- the flag
+    (argparse.REMAINDER), so `common-dev test --full` never reaches it -- the flag
     lands in rest and is silently ignored. Re-parse the leftovers here so the
     flags work in the position people actually type them."""
-    p = argparse.ArgumentParser(prog="common test", add_help=False)
+    p = argparse.ArgumentParser(prog="common-dev test", add_help=False)
     p.add_argument("--gateway")
     p.add_argument("--repeats", type=int)
     p.add_argument("--full", action="store_true")
@@ -3524,7 +3480,7 @@ def _repl_args(line: str) -> list[str]:
 def build_repl_help() -> str:
     return dim(
         "/ask (implicit: just type)  /benchmark  /status  /peers  /privacy  /whoami  /report  /reports\n"
-        "/update  /help  /exit     (join and leave belong in their own terminal: `common join`)"
+        "/update  /help  /exit     (join and leave belong in their own terminal: `common-dev join`)"
     )
 
 
@@ -3559,7 +3515,7 @@ def cmd_benchmark(model: str | None, *, local: bool = False) -> None:
         print(comment(str(e)))
         return
     if not api_health.get("ready", True):
-        print(red("✗ the local model is still loading; try /benchmark again when `common status` says up."))
+        print(red("✗ the local model is still loading; try /benchmark again when `common-dev status` says up."))
         return
 
     print(f"{GLYPH_WORK} running 10 sequential greedy requests (max 96 output tokens each)")
@@ -3688,7 +3644,7 @@ def interactive_session(gateway: str, args: argparse.Namespace) -> None:
             cmd_update(force=any(t in ("--force", "--force-update") for t in line.split()[1:]))
             continue
         if line.startswith("/test"):
-            # /test full -> the 3-repeat sweep, same as `common test --full`
+            # /test full -> the 3-repeat sweep, same as `common-dev test --full`
             args.full = "full" in line.split()[1:]
             cmd_test(gateway, args)
             continue
@@ -3727,7 +3683,7 @@ def main() -> None:
     sys.stdout.reconfigure(line_buffering=True)
     _enable_windows_ansi()
 
-    parser = argparse.ArgumentParser(prog="common", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter, add_help=False)
+    parser = argparse.ArgumentParser(prog="common-dev", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter, add_help=False)
     parser.add_argument("verb", nargs="?", default=None)
     parser.add_argument("rest", nargs=argparse.REMAINDER)
     parser.add_argument("--gateway", default=os.environ.get("COMMON_GATEWAY_URL", DEFAULT_GATEWAY))
@@ -3751,9 +3707,9 @@ def main() -> None:
     # for any comparison you want to run yourself.
     parser.add_argument("--no-compose", action="store_true", help="ask: force a single node, never a panel (the Alpha default)")
     parser.add_argument("--compose", action="store_true", help="ask: compose wherever structurally possible (off by default in Alpha)")
-    # `common peers` only
+    # `common-dev peers` only
     parser.add_argument("--all", action="store_true", help="peers: include machines that have left")
-    # `common report` only. These are also picked out of `rest` when they are
+    # `common-dev report` only. These are also picked out of `rest` when they are
     # written after the verb, which is how they read to type -- REMAINDER means
     # only one of the two positions can reach argparse, so both are handled.
     parser.add_argument("--reason", default=None, help="report: why the answer was bad (" + ", ".join(REPORT_REASONS) + ")")
@@ -3768,7 +3724,7 @@ def main() -> None:
     # `common recommend` only
     parser.add_argument("--machines", type=int, default=1, help="recommend: plan an install across N machines")
     parser.add_argument("--ram", type=float, default=8.0, help="recommend: RAM per machine in GB (default 8)")
-    # `common test` only
+    # `common-dev test` only
     parser.add_argument("--repeats", type=int, default=1, help="test: repeats per probe per node")
     parser.add_argument("--full", action="store_true", help="test: 3 repeats per probe")
     parser.add_argument("--nodes-only", action="store_true", help="test: skip the routing check")
@@ -3790,7 +3746,7 @@ def main() -> None:
         args.legacy = True
     _LEGACY_GATEWAY[0] = bool(args.legacy)
 
-    # `common update` does its own check and reports the outcome, so the silent
+    # `common-dev update` does its own check and reports the outcome, so the silent
     # startup update is skipped for it -- otherwise the update would happen first
     # and the explicit command would then report "already up to date".
     if not args.no_update and args.verb != "update":
@@ -3814,7 +3770,7 @@ def main() -> None:
 
     if args.verb == "ask":
         # `rest` is argparse.REMAINDER, so flags typed after the verb (the README's
-        # `common ask --temperature 0.7 "..."`) were sent as part of the question and
+        # `common-dev ask --temperature 0.7 "..."`) were sent as part of the question and
         # silently ignored. Take the ask flags that come before the question; anything
         # after the first non-flag token is the question, untouched.
         rest = list(args.rest or [])
@@ -3852,7 +3808,7 @@ def main() -> None:
                 break
         question = " ".join(rest)
         if not question:
-            print(red("✗ ask needs a question: common ask \"...\""), file=sys.stderr)
+            print(red("✗ ask needs a question: common-dev ask \"...\""), file=sys.stderr)
             sys.exit(1)
         compose_mode = "never" if args.no_compose else ("always" if args.compose else None)
         cmd_ask(gateway, question, args.region, args.model, args.local, args.json,
@@ -3862,9 +3818,9 @@ def main() -> None:
     elif args.verb == "peers":
         # `rest` is argparse.REMAINDER, so anything after the verb is captured
         # there rather than parsed -- that is deliberate and load-bearing for
-        # `common ask "what does --all do?"`, whose question must survive
+        # `common-dev ask "what does --all do?"`, whose question must survive
         # intact. The cost is that a flag written after any other verb is
-        # silently ignored, and `common peers --all` is the natural way to
+        # silently ignored, and `common-dev peers --all` is the natural way to
         # type it. `peers` takes no free text, so accept either side.
         rest = args.rest or []
         cmd_peers(
@@ -3897,12 +3853,12 @@ def main() -> None:
         cmd_join_or_serve("join", gateway, args)
     elif args.verb == "rpc":
         print(red("✗ `common rpc` was removed: the v0.2 RPC-group prototype was replaced by the layer network."), file=sys.stderr)
-        print(dim("  → common join --network    (see docs/layer-network.md)"), file=sys.stderr)
+        print(dim("  → common-dev join --network    (see docs/layer-network.md)"), file=sys.stderr)
         sys.exit(2)
     elif args.verb == "serve":
         model = args.rest[0] if args.rest else args.model
         if not model:
-            print(red("✗ serve needs a model: common serve <model>"), file=sys.stderr)
+            print(red("✗ serve needs a model: common-dev serve <model>"), file=sys.stderr)
             sys.exit(1)
         cmd_join_or_serve("serve", gateway, args, extra_model=model)
     elif args.verb == "leave":

@@ -8,9 +8,9 @@ Standard library only, so join.py can import it before anything is installed.
 A runtime is a Python that can import commonnet and its dependencies (cryptography, torch, and
 mlx or bitsandbytes; a machine with neither Apple silicon nor an NVIDIA GPU serves on the CPU with
 plain torch). If the interpreter running join.py already has them, it is used. Otherwise a
-virtual environment is made under ~/.common-network/runtime-venv and the pinned requirements for this
+virtual environment is made under ~/.common-network-dev/runtime-venv and the pinned requirements for this
 platform are installed into it. commonnet itself comes from a checkout (COMMONNET_SRC) or from the
-repository tarball for COMMONNET_REF, unpacked once into ~/.common-network/commonnet-src.
+repository tarball for COMMONNET_REF, unpacked once into ~/.common-network-dev/commonnet-src.
 
 The Windows/Linux NVIDIA path (CUDA torch + bitsandbytes) is written from the documentation and has
 not been run on a machine with a GPU. The CPU path (CPU torch, bfloat16) is tested on a Mac's CPU only,
@@ -39,7 +39,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 REPO = "TheCommonAI/common-network-dev"
-HOME_DIR = Path(os.environ.get("COMMON_NETWORK_HOME") or Path.home() / ".common-network")
+HOME_DIR = Path(os.environ.get("COMMON_NETWORK_HOME") or Path.home() / ".common-network-dev")
 RUNTIME_VENV = HOME_DIR / "runtime-venv"
 SOURCE_DIR = HOME_DIR / "commonnet-src"
 # Pin this to a release tag (for example v0.3.3) when cutting one; "main" follows the repository.
@@ -320,7 +320,7 @@ class Check:
 
 def _unreachable(url: str, urlopen=urllib.request.urlopen, timeout: float = 8.0) -> str | None:
     """None if something answers at `url` (any HTTP status counts as an answer), else why it could not be reached."""
-    request = urllib.request.Request(url, method="HEAD", headers={"User-Agent": "common-join"})
+    request = urllib.request.Request(url, method="HEAD", headers={"User-Agent": "common-dev-join"})
     try:
         urlopen(request, timeout=timeout).close()
     except urllib.error.HTTPError:
@@ -390,7 +390,7 @@ def gateway_from_env(env) -> str | None:
 def preflight(env=None, *, system: str | None = None, machine: str | None = None, nvidia: bool | None = None,
               urlopen=urllib.request.urlopen, probe_gpu=nvidia_free_gib, probe_memory=total_memory_gib,
               probe_disk=lambda: free_disk_gib(Path.home()), gateway: str | None = None) -> list[Check]:
-    """Everything `common join` needs from this machine, checked before anything is downloaded. Read-only, and fast.
+    """Everything `common-dev join` needs from this machine, checked before anything is downloaded. Read-only, and fast.
 
     Blocking failures stop the join with the reason and the fix. The directory is only a warning: a node can
     still find its peers through the seed list without it.
@@ -493,7 +493,7 @@ def report(checks: list[Check], log=print) -> int:
     if blocking(checks):
         log("Fix the items marked FAIL, then run this check again.")
         return 1
-    log("This machine can join. Run `common join` to start.")
+    log("This machine can join. Run `common-dev join` to start.")
     return 0
 
 
@@ -681,7 +681,7 @@ def find_runtime_python(current_python, run=subprocess.run, which=shutil.which) 
         if runtime_python_supported(candidate, run):
             return candidate
     raise LayersError("No compatible Python was found for the model dependencies. Install Python 3.12 "
-                      "alongside your existing Python, then run common join again. "
+                      "alongside your existing Python, then run common-dev join again. "
                       "macOS: brew install python@3.12; Windows: install Python 3.12 from python.org; "
                       "Linux: install python3.12 and python3.12-venv with your package manager. "
                       "Your system Python does not need to be removed or downgraded.")
@@ -713,14 +713,14 @@ def install_managed_environment(venv: Path, *, run=subprocess.run, dry_run=False
                 result = run(bootstrap, env=env)
                 if result.returncode != 0:
                     raise LayersError(f"Downloading Common's Python installer failed (exit {result.returncode}). "
-                                      "Check your connection and run common join again.")
+                                      "Check your connection and run common-dev join again.")
         result = run(command, env=env)
         if result.returncode != 0:
             raise LayersError(f"Automatic Python setup failed (exit {result.returncode}). "
-                              "Check the error above and run common join again.")
+                              "Check the error above and run common-dev join again.")
     except (OSError, subprocess.SubprocessError) as error:
         raise LayersError(f"Could not set up Common's private Python: {error}. "
-                          "Check your connection and run common join again.") from None
+                          "Check your connection and run common-dev join again.") from None
 
 
 def ensure_runtime(kind: str, *, source: Path, current_python=None, venv: Path = RUNTIME_VENV,
@@ -797,9 +797,9 @@ def ensure_runtime(kind: str, *, source: Path, current_python=None, venv: Path =
                 and "c10.dll" in detail.lower()):
             suffix += ("\nCommon installs the required Microsoft C++ runtime DLLs into its private Python "
                        "environment. If this still fails, check the earlier pip output for an "
-                       "msvc-runtime install error, then run common join again to resume setup.")
+                       "msvc-runtime install error, then run common-dev join again to resume setup.")
         raise LayersError("the runtime installed but commonnet still cannot be imported. "
-                          f"The environment is at {venv}; fix the import error above and run common join again."
+                          f"The environment is at {venv}; fix the import error above and run common-dev join again."
                           f"{suffix}")
     return str(python)
 

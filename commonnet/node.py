@@ -1,4 +1,4 @@
-"""A peer of the decentralised layer network: what `common join --network` runs. See docs/network-contract.md.
+"""A peer of the decentralised layer network: what `common-dev join --network` runs. See docs/network-contract.md.
 
     python -m commonnet.node --network https://SEED-URL        # learn the manifest from a seed peer
     python -m commonnet.node --network manifest.json --seed https://SEED-URL
@@ -46,13 +46,13 @@ def direct_mod_default_dht() -> int:
     return DEFAULT_DHT_PORT
 
 
-HOME = Path(os.environ.get("COMMON_NETWORK_HOME") or Path.home() / ".common-network")
+HOME = Path(os.environ.get("COMMON_NETWORK_HOME") or Path.home() / ".common-network-dev")
 NETWORK_ENV = "COMMONNET_NETWORK"
 # The operator fills in always-on peers here once there are any; --seed and the manifest add more.
 DEFAULT_SEEDS: tuple[str, ...] = ()
 # Beta flagship. Keep main.json as the explicit Qwen3-8B fallback network.
 DEFAULT_MANIFEST = Path(__file__).resolve().parent / "networks" / "nanbeige4.3-33b.json"
-# Short names accepted by common join --network NAME. Keep this explicit so test
+# Short names accepted by common-dev join --network NAME. Keep this explicit so test
 # manifests in the same directory are never exposed as user choices.
 NETWORK_MODELS = {
     "qwen3-8b": "main.json",
@@ -86,7 +86,7 @@ STUB_GIB = 100.0
 
 STATUS_ENV = "COMMONNET_STATUS_FILE"
 STATUS_SECONDS = 2.0
-DEFAULT_API_PORT = 11440
+DEFAULT_API_PORT = 11441
 
 
 class NodeError(RuntimeError):
@@ -604,7 +604,7 @@ class Node:
         self.log(f"up at {self.url}")
         self._log_plan_readiness()
         self._log_direct_capability()
-        self.log(f"you are part of the network. A friend can join through you with:  common join --network {self.url}")
+        self.log(f"you are part of the network. A friend can join through you with:  common-dev join --network {self.url}")
         if self._api_port is not None:
             self._start_api()
         return self
@@ -1265,7 +1265,7 @@ class Node:
         try:
             proc, url = self._tunnel_opener()(local, self.server.port)
         except Exception as e:
-            raise NodeError(f"could not open a tunnel ({e}). Is cloudflared installed? `common join` installs it.") from None
+            raise NodeError(f"could not open a tunnel ({e}). Is cloudflared installed? `common-dev join` installs it.") from None
         with self._lock:
             self._tunnel_proc, self.url = proc, url
             from commonnet.net import client as _nc
@@ -1512,7 +1512,7 @@ def check_backend_supported(manifest: Manifest, hardware: Hardware) -> None:
     supported = ", ".join(names[b] for b in have) or "none"
     raise NodeError(f"{manifest.model.get('name', manifest.id)} (network {manifest.id}) has no {names.get(hardware.backend, hardware.backend)} "
                     f"checkpoint, so this machine cannot serve it. Supported here: {supported}. "
-                    "Join the default network instead (`common join --network`), or use a supported machine.")
+                    "Join the default network instead (`common-dev join --network`), or use a supported machine.")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1534,14 +1534,14 @@ def build_parser() -> argparse.ArgumentParser:
                    help=f"also hold the first N layers (a stage boundary; on = the first stage) and run them in the chat client, so the "
                         f"prompt stays local and the first network hop is removed when enabled; auto = only if this machine is fast "
                         f"and has the memory. Default auto; use off to disable (or set {localfront.ENV})")
-    p.add_argument("--identity-dir", type=Path, help="where this peer's key lives (default: ~/.common-network/net/<network>)")
+    p.add_argument("--identity-dir", type=Path, help="where this peer's key lives (default: ~/.common-network-dev/net/<network>)")
     p.add_argument("--stub", action="store_true", help="serve an identity block with no weights (tests)")
     p.add_argument("--no-tunnel", action="store_true", help="do not open a tunnel; publish --advertise or the loopback URL")
     p.add_argument("--no-rtc", action="store_true", help="disable automatic WebRTC peer links; use HTTP/tunnels only")
     p.add_argument("--advertise", metavar="URL", help="with --no-tunnel: the URL to publish")
     p.add_argument("--status-file", type=Path, metavar="PATH",
                    help=f"where to write the status JSON the desktop app reads every 2 s (or set {STATUS_ENV}; "
-                        "default: ~/.common-network/net/status.json)")
+                        "default: ~/.common-network-dev/net/status.json)")
     p.add_argument("--no-draft", action="store_true", help="Turn off speculative decoding in the local chat API (on by default for greedy requests on models that support it; same as COMMONNET_DRAFT=0)")
     p.add_argument("--api", nargs="?", const=DEFAULT_API_PORT, default=None, type=int, metavar="PORT",
                    help=f"also serve the OpenAI-compatible chat API on 127.0.0.1:PORT (default {DEFAULT_API_PORT}) "
@@ -1555,7 +1555,7 @@ def build_parser() -> argparse.ArgumentParser:
     d.add_argument("--external-port", type=int, metavar="N", help="the TCP port the internet uses to reach --port (default: the same)")
     d.add_argument("--dht-port", type=int, default=0, metavar="N", help="UDP port for the DHT (default: any; forward it so others can reach you)")
     d.add_argument("--no-tunnel-fallback", action="store_true", help="with --direct: refuse to start rather than use a tunnel when unreachable")
-    d.add_argument("--auto-direct", action="store_true", help="what plain `common join` passes: try a direct connection "
+    d.add_argument("--auto-direct", action="store_true", help="what plain `common-dev join` passes: try a direct connection "
                    "(default ports TCP 7471 / UDP 7472, a free port if busy), verified by the gateway and the DHT, and use the "
                    "tunnel when that is not possible. Ignored with --direct or --no-tunnel")
     d.add_argument("--direct-loopback", action="store_true", help=argparse.SUPPRESS)  # tests only: publish https://127.0.0.1

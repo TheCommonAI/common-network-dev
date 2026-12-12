@@ -8,11 +8,11 @@ https://github.com/TheCommonAI/common-network-dev. This program comes with
 ABSOLUTELY NO WARRANTY.
 
 Usage:
-    common-chat                    # interactive chat
-    common-chat "your question"    # one-shot
+    common-dev-chat                    # interactive chat
+    common-dev-chat "your question"    # one-shot
 
-Needs `common join` running on this machine. Talks to that node's local API
-at http://127.0.0.1:11440/v1, not to a central gateway. Every reply is
+Needs `common-dev join` running on this machine. Talks to that node's local API
+at http://127.0.0.1:11441/v1, not to a central gateway. Every reply is
 followed by a line showing which peers answered and where the time went.
 
 On every run it checks GitHub for a newer version of itself and updates
@@ -41,8 +41,8 @@ UPDATE_URL = f"https://raw.githubusercontent.com/{REPO}/main/chat/chat.py"
 #
 # This client never registers a node -- join.py owns that -- so the gateway
 # records nothing about it today; it only reads the header on POST /nodes. It
-# is sent anyway, and named "common-cli" rather than "common-chat", because the
-# three terminal entry points (common, common-chat, common join) install as one
+# is sent anyway, and named "common-cli" rather than "common-dev-chat", because the
+# three terminal entry points (common, common-dev-chat, common-dev join) install as one
 # program from one installer, and the question the field exists to answer is
 # app-versus-terminal, not which terminal verb was used. The same string in all
 # three files is what keeps those two buckets clean.
@@ -218,7 +218,7 @@ def self_update() -> None:
 
 def _contributor_headers(gateway: str) -> dict:
     """The node token of the machine this client runs on, if it has joined
-    (see `common join`). A gateway running REQUIRE_CONTRIBUTION passes a
+    (see `common-dev join`). A gateway running REQUIRE_CONTRIBUTION passes a
     request only while the machine asking is also a machine donating; on open
     gateways the header is simply ignored.
 
@@ -226,7 +226,7 @@ def _contributor_headers(gateway: str) -> dict:
     at anyone's server, and a credential that followed the flag would be
     handed to whoever runs it."""
     try:
-        with open(os.path.expanduser("~/.common-network/identity.json")) as f:
+        with open(os.path.expanduser("~/.common-network-dev/identity.json")) as f:
             identity = json.load(f)
         token = identity.get("node_token")
         issuer = (identity.get("gateway") or "").rstrip("/")
@@ -289,7 +289,7 @@ def _stream_chat_gateway(gateway: str, messages: list[dict], region: str | None,
         detail = e.read().decode(errors="ignore")
         if e.code == 401:
             raise RuntimeError(
-                "401: this gateway answers its contributors — run `common join` on this "
+                "401: this gateway answers its contributors — run `common-dev join` on this "
                 "machine first, then chat from it. (" + detail + ")"
             )
         raise RuntimeError(f"{e.code}: {detail}")
@@ -300,7 +300,7 @@ def _stream_chat_gateway(gateway: str, messages: list[dict], region: str | None,
     # X-Common-Score is deliberately not read here. It is a blend of
     # similarity, cost and latency, and the only thing this client ever did
     # with it was render it as "{n} match" -- a claim the network cannot
-    # support. See the note in print_footer. `common ask -v` still shows the
+    # support. See the note in print_footer. `common-dev ask -v` still shows the
     # raw value, where its meaning is understood.
     route_hdr = resp.headers.get("X-Common-Route-Ms")
     routing_ms = int(route_hdr) if (route_hdr or "").isdigit() else None
@@ -333,10 +333,10 @@ def _stream_chat_gateway(gateway: str, messages: list[dict], region: str | None,
 
 # --- The layer network ------------------------------------------------------
 #
-# A machine running `common join --network --api` serves an OpenAI-compatible chat API on loopback and writes a
+# A machine running `common-dev join --network --api` serves an OpenAI-compatible chat API on loopback and writes a
 # status file. Chat talks to that, not to the gateway. COMMON_LEGACY_GATEWAY=1 (or --legacy) keeps the old path.
 
-LAYER_API_PORT = 11440
+LAYER_API_PORT = 11441
 
 
 def use_gateway(args=None) -> bool:
@@ -345,7 +345,7 @@ def use_gateway(args=None) -> bool:
 
 def _status_path() -> Path:
     override = os.environ.get("COMMONNET_STATUS_FILE")
-    return Path(override) if override else Path.home() / ".common-network" / "net" / "status.json"
+    return Path(override) if override else Path.home() / ".common-network-dev" / "net" / "status.json"
 
 
 def _read_status() -> dict | None:
@@ -366,10 +366,10 @@ def _layer_base(status: dict | None) -> str:
 def _no_peer_message(status: dict | None) -> str:
     state = (status or {}).get("state")
     if state in ("starting", "downloading", "loading", "moving"):
-        return f"your peer is still getting ready ({state}); try again in a moment, or run `common status`."
+        return f"your peer is still getting ready ({state}); try again in a moment, or run `common-dev status`."
     if state == "up":
-        return "your peer is running without the chat API; restart it with `common join --network --api`."
-    return "no peer is running on this machine. Join the network and open the chat API: `common join --network --api`."
+        return "your peer is running without the chat API; restart it with `common-dev join --network --api`."
+    return "no peer is running on this machine. Join the network and open the chat API: `common-dev join --network --api`."
 
 
 def stream_chat_layers(messages: list[dict]) -> Turn:
@@ -458,7 +458,7 @@ def list_nodes(gateway: str, legacy: bool = False) -> None:
     peers = (status or {}).get("peers") or []
     if not peers:
         print(dim("no peers visible from this machine."))
-        print(dim("  → common join --network --api"))
+        print(dim("  → common-dev join --network --api"))
         return
     for p in peers:
         badge = GLYPH_DONE if p.get("state") == "up" else GLYPH_FAILED

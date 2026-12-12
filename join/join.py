@@ -10,9 +10,9 @@ ABSOLUTELY NO WARRANTY.
 Serves a slice of the shared model's layers on this machine. First run sets
 up a private Python environment, picks the layers the network needs most that
 fit your memory, downloads only those layers, and starts serving. This internal
-launcher stays in the foreground; the `common join` CLI installs it as a background
-service. Ctrl+C leaves a foreground session cleanly. `common ask` talks to this
-node's local API at http://127.0.0.1:11440/v1.
+launcher stays in the foreground; the `common-dev join` CLI installs it as a background
+service. Ctrl+C leaves a foreground session cleanly. `common-dev ask` talks to this
+node's local API at http://127.0.0.1:11441/v1.
 
 Usage:
     python3 join.py                      # serve a slice in this terminal
@@ -154,7 +154,7 @@ LLAMA_STARTUP_TIMEOUT_SECONDS = 180
 #
 # The desktop app and this CLI deliberately share everything that matters --
 # the same gateway, the same endpoints, the same node_token in the same
-# ~/.common-network/identity.json -- so that one machine is one node however it
+# ~/.common-network-dev/identity.json -- so that one machine is one node however it
 # joined. That is the right default and it leaves the two indistinguishable in
 # the registry: `GET /nodes` describes the machine, never the program that
 # spoke for it. This string is the only thing that separates them, and without
@@ -303,12 +303,12 @@ def _force_utf8_output() -> None:
     That is not a cosmetic problem, because the two places output is redirected
     are the two that matter most here:
 
-      - `common join --permanent` writes the scheduled task as
+      - `common-dev join --permanent` writes the scheduled task as
         `cmd /c "... >> join.log 2>&1"`, so every run of the service sends both
         streams to a file. The service then died printing its own banner --
         before ensure_model, before the worker, before registering. A Windows
         node installed this way never came up and never installed its model.
-      - `common leave` runs `--remove-permanent` with capture_output=True and
+      - `common-dev leave` runs `--remove-permanent` with capture_output=True and
         greps the result for "Removed". The child was killed by the same
         UnicodeEncodeError printing the ✓, so the message was never written and
         the check could not succeed.
@@ -385,7 +385,7 @@ def die(msg: str, code: int = 1) -> None:
     sys.exit(code)
 
 
-IDENTITY_PATH = Path.home() / ".common-network" / "identity.json"
+IDENTITY_PATH = Path.home() / ".common-network-dev" / "identity.json"
 
 
 def default_node_name() -> str:
@@ -401,7 +401,7 @@ def default_node_name() -> str:
 
 def write_identity(gateway: str, name: str, node_id: str, catalogue_id: str | None, domain_tags: list[str] | None, node_token: str | None = None) -> None:
     """Local record of the most recent node this machine registered -- read by
-    `common status` / `common whoami` / `common contrib`. Not a cryptographic
+    `common-dev status` / `common-dev whoami` / `common-dev contrib`. Not a cryptographic
     identity (see COMMON. CLI design doc's local-keypair vision) -- just a
     name, deliberately simple until that's a considered decision, not a guess.
 
@@ -501,7 +501,7 @@ def gateway_json(method: str, url: str, body: dict | None = None, headers: dict 
         except urllib.error.HTTPError as e:
             if e.code == 410:
                 die("the old Common gateway has been retired, so `--legacy` and --model no longer work. "
-                    "Run `common join` (no flags) to join the new decentralised network on a Mac with "
+                    "Run `common-dev join` (no flags) to join the new decentralised network on a Mac with "
                     "Apple silicon, a PC with an NVIDIA GPU, or any PC (it serves on its CPU).")
             raise  # a real answer -- and an HTTPError is a URLError, so this comes first
         except (urllib.error.URLError, socket.timeout, OSError):
@@ -685,7 +685,7 @@ def stop_process(proc: subprocess.Popen | None, timeout: float = 5.0) -> None:
     Both children here -- llama-server and cloudflared -- are things this
     process is responsible for; neither is useful once this one is gone, and
     llama-server in particular *keeps the port*. An orphaned one is worse than
-    untidy: the next `common join` would start a second llama-server that cannot
+    untidy: the next `common-dev join` would start a second llama-server that cannot
     bind 11436, and whichever of the two is answering /health is then a coin toss
     the new node loses silently, serving a model it did not intend to.
 
@@ -750,13 +750,13 @@ def start_llama_server(gguf: Path, wire_name: str, port: int = LLAMA_PORT) -> su
     argv = mod.llama_server_argv(binary, gguf, port, alias=wire_name,
                                  sleep_idle_seconds=sleep_idle)
     print(f"{GLYPH_ROUTE} {dim('starting the model runtime...')}")
-    log_path = Path.home() / ".common-network" / "runtime.log"
+    log_path = Path.home() / ".common-network-dev" / "runtime.log"
     log_path.parent.mkdir(parents=True, exist_ok=True)
     try:
         with log_path.open("ab") as log:
             proc = subprocess.Popen(argv, stdout=log, stderr=log)
     except OSError as e:
-        die_with_fix(f"couldn't start llama-server: {e}", "Run `common join` again to retry the fetch.")
+        die_with_fix(f"couldn't start llama-server: {e}", "Run `common-dev join` again to retry the fetch.")
 
     # Registered here, the moment the child exists, because the exits that leak
     # it are not the orderly ones. `die()` covers registration failures, a
@@ -790,7 +790,7 @@ def wait_for_llama(proc: subprocess.Popen, gguf: Path, port: int = LLAMA_PORT) -
     while time.monotonic() < deadline:
         if proc.poll() is not None:
             die_with_fix(f"the model runtime exited with code {proc.returncode}.",
-                         "See ~/.common-network/runtime.log for the runtime error.")
+                         "See ~/.common-network-dev/runtime.log for the runtime error.")
         try:
             http_json("GET", f"{url}/health", timeout=5)
         except urllib.error.HTTPError as e:
@@ -941,7 +941,7 @@ def resolve_source(source: str):
 
 
 def is_installable(source: str) -> bool:
-    """Whether common-join can provision this catalogue entry itself.
+    """Whether common-dev-join can provision this catalogue entry itself.
 
     Asked far more often than the spec is needed -- for listing, for ranking,
     for the "is there a local alternative" question -- and asking it should not
@@ -1005,7 +1005,7 @@ def print_catalogue(gateway: str, hw: dict) -> None:
 
         if not provisionable:
             kind = m["source"].split(":", 1)[0]
-            mark = f"{GLYPH_FAILED} {dim(f'not installable by common-join ({kind} source)')}"
+            mark = f"{GLYPH_FAILED} {dim(f'not installable by common-dev-join ({kind} source)')}"
         elif fits:
             mark = f"{GLYPH_DONE} runnable"
             installable_count += 1
@@ -1087,7 +1087,7 @@ def _warn_if_underpowered(gateway: str, hw: dict, chosen_id: str | None, chosen_
                   f"right now, so the network is offering you a smaller model than your "
                   f"hardware deserves."))
     print(comment("a node keeps whatever model it joined with, so this is worth fixing first."))
-    print(dim(f"  → close some apps, then re-run:   common join"))
+    print(dim(f"  → close some apps, then re-run:   common-dev join"))
     print(dim(f"  → or continue with {chosen_name} anyway"))
     print()
 
@@ -1104,7 +1104,7 @@ def resolve_model(gateway: str, args: argparse.Namespace) -> tuple[str, list[str
         match = next((m for m in catalogue if m["id"] == args.model), None)
         if match:
             if not is_installable(match["source"]):
-                die(f"'{args.model}' is an API-based catalogue entry ({match['source']}) — not something common-join can run locally.")
+                die(f"'{args.model}' is an API-based catalogue entry ({match['source']}) — not something common-dev-join can run locally.")
             return match["source"], match["domain_tags"], match["id"], match["capability_text"]
         # Not a catalogue id -- treat it as a raw source string, which for a bare
         # `mathstral:7b` means "that tag in Ollama's registry", same as before.
@@ -1117,7 +1117,7 @@ def resolve_model(gateway: str, args: argparse.Namespace) -> tuple[str, list[str
         else:
             source = f"ollama:{args.model}"
         if not is_installable(source):
-            die(f"'{args.model}' is not something common-join can install "
+            die(f"'{args.model}' is not something common-dev-join can install "
                 f"(unrecognised source '{source}').")
         return source, None, None, None
 
@@ -1139,26 +1139,26 @@ def resolve_model(gateway: str, args: argparse.Namespace) -> tuple[str, list[str
 
     if not is_installable(assignment["source"]):
         print(f"{GLYPH_FORMING} {red('the network needs this most, but it can only run as a hosted API:')}")
-        print(comment(f"{', '.join(assignment['domain_tags'])} is served by {assignment['source']}, not something common-join can pull and run locally."))
+        print(comment(f"{', '.join(assignment['domain_tags'])} is served by {assignment['source']}, not something common-dev-join can pull and run locally."))
         fallback = _best_local_fallback(gateway, hw, exclude_id=assignment["catalogue_id"])
         if not fallback:
             print(dim("no locally-runnable catalogue model fits this machine either."))
-            print(dim("  → see other options:   common-join --list-catalogue"))
+            print(dim("  → see other options:   common-dev-join --list-catalogue"))
             sys.exit(0)
         print(f"{GLYPH_ROUTE} next best you can run locally   {blue(fallback['display_name'], bold=True)}")
         if not args.auto:
             if not prompt_yes_no(f"provision {fallback['display_name']} instead?"):
                 print(dim("no changes made."))
-                print(dim("  → pick manually:   common-join --model <id>"))
-                print(dim("  → see options:     common-join --list-catalogue"))
+                print(dim("  → pick manually:   common-dev-join --model <id>"))
+                print(dim("  → see options:     common-dev-join --list-catalogue"))
                 sys.exit(0)
         return fallback["source"], fallback["domain_tags"], fallback["id"], fallback["capability_text"]
 
     if not args.auto:
         if not prompt_yes_no(f"provision {assignment['display_name']} on this machine?"):
             print(dim("no changes made."))
-            print(dim("  → pick manually:   common-join --model <id>"))
-            print(dim("  → see options:     common-join --list-catalogue"))
+            print(dim("  → pick manually:   common-dev-join --model <id>"))
+            print(dim("  → see options:     common-dev-join --list-catalogue"))
             sys.exit(0)
 
     return assignment["source"], assignment["domain_tags"], assignment["catalogue_id"], assignment["capability_text"]
@@ -1166,7 +1166,7 @@ def resolve_model(gateway: str, args: argparse.Namespace) -> tuple[str, list[str
 
 def _best_local_fallback(gateway: str, hw: dict, exclude_id: str | None) -> dict | None:
     """Best locally-runnable catalogue entry this hardware can fit, for when
-    /assign's top pick is an API-hosted specialist common-join can't
+    /assign's top pick is an API-hosted specialist common-dev-join can't
     provision. Prefers verified-in-lane, then the smallest model (safest
     fit under headroom)."""
     catalogue = fetch_catalogue(gateway)
@@ -1466,15 +1466,15 @@ def start_tunnel(target_url: str = WORKER_URL,
     sys.exit(1)
 
 
-LAUNCHD_LABEL = "network.common.join"
-SYSTEMD_UNIT = "common-join.service"
-SCHTASKS_NAME = "CommonNetworkJoin"
+LAUNCHD_LABEL = "network.common.dev.join"
+SYSTEMD_UNIT = "common-dev-join.service"
+SCHTASKS_NAME = "CommonNetworkDevJoin"
 
 
 def _direct_flags(args: argparse.Namespace) -> list[str]:
     """The --direct options as `commonnet.node` flags, in `--name=value` form. Empty unless --direct was given."""
     if not getattr(args, "direct", False):
-        # Plain `common join`: try a direct connection, fall back to the tunnel. --no-direct keeps the tunnel only.
+        # Plain `common-dev join`: try a direct connection, fall back to the tunnel. --no-direct keeps the tunnel only.
         return ["--no-rtc"] if getattr(args, "no_direct", False) else ["--auto-direct"]
     flags = ["--direct"]
     flags += [f"--bootstrap={b}" for b in (getattr(args, "bootstrap", None) or [])]
@@ -1558,13 +1558,13 @@ def _macos_plist_path() -> Path:
 
 def install_macos_service(argv: list[str], *, label: str = LAUNCHD_LABEL) -> None:
     plist_path = _macos_plist_path() if label == LAUNCHD_LABEL else _macos_plist_path().with_name(label + ".plist")
-    log_path = Path.home() / ".common-network" / "join.log"
+    log_path = Path.home() / ".common-network-dev" / "join.log"
     log_path.parent.mkdir(parents=True, exist_ok=True)
 
     # launchd's default PATH doesn't include /usr/local/bin or /opt/homebrew/bin,
     # so cloudflared (installed there) won't resolve unless we carry over the
     # PATH from the shell that ran --permanent. The model runtime does not depend
-    # on this: it is fetched into ~/.common-network/runtime and spawned by
+    # on this: it is fetched into ~/.common-network-dev/runtime and spawned by
     # absolute path, which is one of the reasons it moved there.
     with open(plist_path, "wb") as f:
         plistlib.dump({
@@ -1769,7 +1769,7 @@ def install_windows_service(argv: list[str], *, name: str = SCHTASKS_NAME) -> No
             die_with_fix(
                 "Common couldn't install its background service because the disk is full.",
                 "Free space on the drive holding your Windows temporary folder and user profile, "
-                "or point TEMP/TMP to a drive with space. Then run common join again. "
+                "or point TEMP/TMP to a drive with space. Then run common-dev join again. "
                 "This setup step writes only a small task file; it has not started a model download.")
         raise
 
@@ -1777,7 +1777,7 @@ def install_windows_service(argv: list[str], *, name: str = SCHTASKS_NAME) -> No
 def _install_windows_service(argv: list[str], *, name: str = SCHTASKS_NAME) -> None:
     if os.name == "nt" and not Path(_windows_pythonw(argv[0])).is_file():
         die("Could not find pythonw.exe beside Python. Install a Windows Python distribution that includes pythonw.exe.")
-    log_path = Path.home() / ".common-network" / "join.log"
+    log_path = Path.home() / ".common-network-dev" / "join.log"
     log_path.parent.mkdir(parents=True, exist_ok=True)
     user = subprocess.run(["whoami"], capture_output=True, text=True, check=True).stdout.strip()
     temporary, task_path = _prepare_windows_task_file(_windows_task_xml(argv, log_path, user), log_path.parent)
@@ -1803,12 +1803,12 @@ def remove_windows_service() -> None:
     print(f"{GLYPH_DONE} removed the scheduled task.")
 
 
-CONTROLS_LABEL = "network.common.controls"
-CONTROLS_TASK = "CommonNetworkControls"
+CONTROLS_LABEL = "network.common.dev.controls"
+CONTROLS_TASK = "CommonNetworkDevControls"
 
 
 def service_config_path() -> Path:
-    return Path.home() / ".common-network" / "service.json"
+    return Path.home() / ".common-network-dev" / "service.json"
 
 
 def _controls_command() -> list[str]:
@@ -1893,7 +1893,7 @@ def install_permanent(args: argparse.Namespace) -> None:
             try:
                 install_controls()
             except (OSError, RuntimeError, subprocess.SubprocessError) as e:
-                print(comment(f"The node is running, but tray setup failed: {e}. Retry with common join --controls."))
+                print(comment(f"The node is running, but tray setup failed: {e}. Retry with common-dev join --controls."))
 
 
 def remove_permanent() -> None:
@@ -1985,14 +1985,14 @@ def choose_mode(args: argparse.Namespace, supported=None) -> str:
     return "network" if (supported or layer_network_supported)() else "legacy"
 
 
-LAYER_FIRST_NOTICE = ("`common join` serves a slice of the shared model in the background. "
-                      "Use the menu-bar/tray controls to set your contribution, and ask with `common ask`. "
-                      "For a terminal session, run `common join --foreground`.")
+LAYER_FIRST_NOTICE = ("`common-dev join` serves a slice of the shared model in the background. "
+                      "Use the menu-bar/tray controls to set your contribution, and ask with `common-dev ask`. "
+                      "For a terminal session, run `common-dev join --foreground`.")
 
 
 def announce_layer_first(marker: Path | None = None, printer=print) -> bool:
     """Say, once per machine, that the default changed. Returns True if it was printed."""
-    marker = marker or (Path.home() / ".common-network" / "layer-first-notice")
+    marker = marker or (Path.home() / ".common-network-dev" / "layer-first-notice")
     if marker.exists():
         return False
     printer(f"{GLYPH_WORK} {LAYER_FIRST_NOTICE}")
@@ -2053,8 +2053,8 @@ def main() -> None:
     parser.add_argument("--bandwidth-mbps", type=float, help="Aggregate model-download and peer payload pacing in megabits/sec (positive; excludes protocol overhead and discovery)")
     parser.add_argument("--local-front", metavar="N|auto|on|off", default=None, help="With the layer network: also hold the first layers (N = a stage boundary; on = first stage; auto = only when fast and memory fits) in the chat client, so prompts stay local and the first network hop disappears. Auto is the default; use off or COMMONNET_LOCAL_FRONT=off to disable. It can use about 1 GB for Qwen3-8B and helps this machine's own chat")
     parser.add_argument("--no-draft", action="store_true", help="With the layer network: turn off speculative decoding in the local chat API (same as COMMONNET_DRAFT=0)")
-    parser.add_argument("--no-api", action="store_true", help="With the layer network: do not serve the local chat API (on by default, so `common ask` and chat apps work). Saves the ~1 GB client part of the model")
-    parser.add_argument("--api", nargs="?", const=11440, default=None, type=int, metavar="PORT", help="With --network: also serve an OpenAI-compatible chat API on 127.0.0.1:PORT (default 11440) from the same process, so a desktop app or any OpenAI-style client can chat with the network. The client part of the model (about 1 GB for Qwen3-8B) loads in the background")
+    parser.add_argument("--no-api", action="store_true", help="With the layer network: do not serve the local chat API (on by default, so `common-dev ask` and chat apps work). Saves the ~1 GB client part of the model")
+    parser.add_argument("--api", nargs="?", const=11441, default=None, type=int, metavar="PORT", help="With --network: also serve an OpenAI-compatible chat API on 127.0.0.1:PORT (default 11441) from the same process, so a desktop app or any OpenAI-style client can chat with the network. The client part of the model (about 1 GB for Qwen3-8B) loads in the background")
     parser.add_argument("--no-direct", action="store_true", help="With the layer network: tunnel only, never try a direct connection (peers are still found through the gateway directory)")
     parser.add_argument("--auto-direct", action="store_true", help=argparse.SUPPRESS)  # old installed services
     parser.add_argument("--direct", action="store_true", help="With the layer network (experimental): force serving over TLS on a public address, found through a DHT. A plain join already tries a direct WebRTC path and falls back to a tunnel; --no-direct skips that. See docs/layer-network.md")
@@ -2064,7 +2064,7 @@ def main() -> None:
     parser.add_argument("--external-port", type=int, metavar="N", help="With --direct: the TCP port the internet uses to reach --direct-port (default: the same)")
     parser.add_argument("--dht-port", type=int, default=None, metavar="N", help="With --direct: UDP port for the DHT (default: any)")
     parser.add_argument("--no-tunnel-fallback", action="store_true", help="With --direct: refuse to start rather than use a tunnel when this machine is not reachable")
-    parser.add_argument("--legacy", action="store_true", help="Retired: the old whole-model gateway. This flag no longer joins anything; run `common join` with no flags")
+    parser.add_argument("--legacy", action="store_true", help="Retired: the old whole-model gateway. This flag no longer joins anything; run `common-dev join` with no flags")
     parser.add_argument("--auto", action="store_true", help="Accept the network's recommended model automatically, no confirmation prompt")
     parser.add_argument("--list-catalogue", action="store_true", help="List catalogue models this machine can run, then exit")
     # The name and operator are published to the whole network (`GET /nodes`
@@ -2085,7 +2085,7 @@ def main() -> None:
     parser.add_argument("--controls", action="store_true", help="Open the background node's menu-bar/tray resource controls")
     parser.add_argument("--no-controls", action="store_true", help="Install the background node without desktop controls (servers)")
     operation = parser.add_mutually_exclusive_group()
-    operation.add_argument("--permanent", action="store_true", help="Install as a background service: starts at login and recovers after crashes (the common join CLI default)")
+    operation.add_argument("--permanent", action="store_true", help="Install as a background service: starts at login and recovers after crashes (the common-dev join CLI default)")
     operation.add_argument("--foreground", action="store_true", help="Serve in this terminal instead of installing the background service; Ctrl+C stops the node")
     parser.add_argument("--check", action="store_true", help="Check that this machine can join the layer network (reads only: nothing is installed, downloaded or started), then exit")
     parser.add_argument("--remove-permanent", action="store_true", help="Remove the background service installed by --permanent, then exit")
@@ -2108,10 +2108,10 @@ def main() -> None:
 
     if args.controls:
         if not service_config_path().is_file():
-            parser.error("Install a background node with common join --permanent first")
+            parser.error("Install a background node with common-dev join --permanent first")
         command = _controls_command()
         if os.name == "nt":
-            log_path = Path.home() / ".common-network" / "join.log"
+            log_path = Path.home() / ".common-network-dev" / "join.log"
             with log_path.open("ab") as log:
                 subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=log,
                                  stderr=subprocess.STDOUT, **_hidden_windows_console())
@@ -2136,7 +2136,7 @@ def main() -> None:
         ("--port", args.port is not None)) if given]
     if removed:
         parser.exit(2, f"removed: {', '.join(removed)} belonged to the v0.2 RPC-group prototype, which the "
-                       "layer network replaced. Use `common join --network` (see docs/layer-network.md).\n")
+                       "layer network replaced. Use `common-dev join --network` (see docs/layer-network.md).\n")
     if args.network is not None and (args.model or args.lan or args.list_catalogue or args.legacy
                                      or args.remove_permanent):
         parser.error("--network cannot be combined with --model, --lan, --list-catalogue, --legacy, or --remove-permanent")
@@ -2165,7 +2165,7 @@ def main() -> None:
     if args.local_front and mode != "network":
         parser.error("--local-front is only used with the layer network (--network, or a plain join on a machine that can serve it)")
     if mode == "network" and args.api is None and not args.no_api and not args.remove_permanent:
-        args.api = 11440  # on by default: `common ask`, `common chat` and chat apps need this peer's local API
+        args.api = 11441  # on by default: `common-dev ask`, `common-dev chat` and chat apps need this peer's local API
 
     if not args.no_update:
         # A node can be left running a join.py that expects a newer worker.py than
@@ -2263,7 +2263,7 @@ def main() -> None:
     if not wait_for_llama(llama_proc, gguf):
         stop_process(llama_proc)
         die_with_fix("the model runtime never started serving.",
-                     "Run `common join` again — the weights are already on disk, so a\n"
+                     "Run `common-dev join` again — the weights are already on disk, so a\n"
                      "  second attempt starts much faster and usually clears it.")
 
     # Start the worker before anything can reach this machine. It holds the
@@ -2283,7 +2283,7 @@ def main() -> None:
         die_with_fix(
             f"couldn't start the Common worker on port {WORKER_PORT}: {e}",
             f"Something else is using port {WORKER_PORT}. Stop it, or if an older\n"
-            f"  `common join` is still running, close that window first.",
+            f"  `common-dev join` is still running, close that window first.",
         )
     print(f"{GLYPH_DONE} worker listening on :{WORKER_PORT} "
           f"{comment('(token-checked, inference only)')}")
@@ -2379,7 +2379,7 @@ def main() -> None:
     # from the gateway's perspective for a short window after coming up.
     # Retrying with the *same* tunnel URL lets DNS catch up; killing the
     # tunnel on first failure and minting a new hostname on the next
-    # `common-join` just restarts the clock.
+    # `common-dev-join` just restarts the clock.
     #
     # The gateway itself retries DNS resolution for up to ~30s before
     # returning 400, so registration requests can block for a while.
@@ -2423,7 +2423,7 @@ def main() -> None:
             if e.code == 409:
                 die(f"registration failed: a node named '{args.name}' is already registered and "
                     f"this machine has no token proving it's ours. Pick a different name "
-                    f"(--name), or run `common leave` / DELETE the old node from its own machine first.")
+                    f"(--name), or run `common-dev leave` / DELETE the old node from its own machine first.")
             die(f"registration failed: {e.code} {detail}")
 
         except (urllib.error.URLError, socket.timeout, TimeoutError) as e:

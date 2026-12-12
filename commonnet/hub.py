@@ -4,7 +4,7 @@ Sharded repo: fetch model.safetensors.index.json and download only the shards ho
 Single-file repo: read the safetensors header with a Range request, Range-download only the needed
 tensors, and write a compact model.safetensors under the cache dir.
 
-Cache: ~/.common-network/commonnet/models/<repo>/<revision>/ (override: COMMONNET_CACHE).
+Cache: ~/.common-network-dev/commonnet/models/<repo>/<revision>/ (override: COMMONNET_CACHE).
 HF_TOKEN (env) is sent as a bearer header to the Hub host only; it is never printed.
 Base URL override (for tests): COMMONNET_HF_ENDPOINT.
 """
@@ -48,7 +48,7 @@ ATTEMPTS = 6  # whole-fetch attempts; each resumes the partial file where the la
 
 def cache_dir(repo: str, revision: str = "main", environ=None) -> str:
     env = os.environ if environ is None else environ
-    root = env.get("COMMONNET_CACHE") or os.path.expanduser("~/.common-network/commonnet/models")
+    root = env.get("COMMONNET_CACHE") or os.path.expanduser("~/.common-network-dev/commonnet/models")
     return os.path.join(root, *repo.split("/"), revision)
 
 
