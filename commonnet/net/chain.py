@@ -8,6 +8,8 @@ enabled for a local test network. No redirects or environment proxies are follow
 from __future__ import annotations
 
 import hashlib
+import math
+import time
 import json
 import re
 from urllib.parse import urlsplit
@@ -84,7 +86,7 @@ def check_hop(value, *, allow_private: bool = False) -> dict:
 
 def decode_request(obj, *, allow_private: bool = False) -> dict:
     protocol._fields(obj, "chain request", ("id", "start_pos", "layers", "route", "which"),
-                     ("ids", "hidden", "sampling", "drafts", "truncate_to", "activation_codec"))
+                     ("ids", "hidden", "sampling", "drafts", "truncate_to", "activation_codec", "timing"))
     if ("ids" in obj) == ("hidden" in obj):
         raise protocol.ProtocolError("chain request needs exactly one of IDs or hidden states")
     layers = protocol.check_layers(obj["layers"])
@@ -124,14 +126,16 @@ def decode_request(obj, *, allow_private: bool = False) -> dict:
     pos = protocol.check_start_pos(obj["start_pos"])
     if cut is not None and cut != pos:
         raise protocol.ProtocolError("chain rollback must cut to this step's start position")
-    return {"id": protocol.check_session_id(obj["id"]), "start_pos": pos,
+    if "timing" in obj and type(obj["timing"]) is not bool:
+        raise protocol.ProtocolError("invalid timing flag")
+    return {"timing": obj.get("timing", False), "id": protocol.check_session_id(obj["id"]), "start_pos": pos,
             "layers": layers, "route": hops, "which": obj["which"], "ids": token_ids,
             "hidden": hidden, "sampling": protocol.check_sampling(obj.get("sampling")),
             "drafts": drafts, "truncate_to": cut, "activation_codec": codec}
 
 
 def check_reply(obj) -> dict:
-    protocol._fields(obj, "chain reply", ("ids",), ("accepted", "next"))
+    protocol._fields(obj, "chain reply", ("ids",), ("accepted", "next", "timing"))
     result = {"ids": ids(obj["ids"])}
     if ("accepted" in obj) != ("next" in obj):
         raise protocol.ProtocolError("verification reply needs accepted and next together")
@@ -143,6 +147,19 @@ def check_reply(obj) -> dict:
         if nxt != result["ids"][-1]:
             raise protocol.ProtocolError("verification next token differs from the returned IDs")
         result.update(accepted=accepted, next=nxt)
+    if "timing" in obj:
+        rows = obj["timing"]
+        if not isinstance(rows, list) or len(rows) > MAX_HOPS:
+            raise protocol.ProtocolError("invalid chain timing rows")
+        clean = []
+        for row in rows:
+            protocol._fields(row, "chain timing", ("layers", "compute_ms", "network_ms"))
+            a, b = protocol.check_layers(row["layers"])
+            compute, network = row["compute_ms"], row["network_ms"]
+            if any(v is not None and (type(v) not in (int, float) or not math.isfinite(v) or not 0 <= v <= 3600000) for v in (compute, network)):
+                raise protocol.ProtocolError("invalid chain timing value")
+            clean.append({"layers": [a,b], "compute_ms": compute, "network_ms": network})
+        result["timing"] = clean
     return result
 
 
@@ -186,9 +203,11 @@ def run(server, obj) -> dict:
         if session.chain_last is not None and session.chain_last[0] == key:
             return session.chain_last[1]
         final = not req["route"]
+        local_started = time.perf_counter()
         out = server.forward(req["id"], req["hidden"], req["start_pos"], req["truncate_to"],
                              ids=req["ids"], output="ids" if final else None,
                              which=req["which"], sampling=req["sampling"])
+        own_ms = (time.perf_counter() - local_started) * 1000
         if final:
             if req["drafts"] is None:
                 reply = {"ids": out}
@@ -207,6 +226,8 @@ def run(server, obj) -> dict:
                       "route": req["route"][1:], "which": req["which"], "hidden": payload}
             if req["activation_codec"] != "float":
                 onward["activation_codec"] = req["activation_codec"]
+            if req["timing"]:
+                onward["timing"] = True
             for field in ("sampling", "drafts", "truncate_to"):
                 if req[field] is not None:
                     onward[field] = req[field]
@@ -230,6 +251,10 @@ def run(server, obj) -> dict:
                 total, served = timing.get("total_ms"), timing.get("server_ms")
                 if timing.get("path") == "/chain" and timing.get("status") == 200 and isinstance(total, (int, float)) and isinstance(served, (int, float)):
                     session.network_ms = (session.network_ms or 0.0) + max(total - served, 0.0)
+                    if req["timing"] and reply.get("timing"):
+                        reply["timing"][0]["network_ms"] = max(total - served, 0.0)
+        if req["timing"]:
+            reply["timing"] = [{"layers": list(req["layers"]), "compute_ms": own_ms, "network_ms": None}] + reply.get("timing", [])
         reply = check_reply(reply)
         session.chain_last = (key, reply)
         return reply

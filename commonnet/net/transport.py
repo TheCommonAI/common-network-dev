@@ -122,6 +122,8 @@ class HttpTransport:
         self._pending_cut: dict[tuple[str, str], int] = {}
         self._chain_sessions: dict[str, dict] = {}
         self._chain_caps: dict[tuple, tuple] = {}
+        self._bench_rows = {}
+        self._bench_enabled = False
         selected = activation_codec if activation_codec is not None else os.environ.get(
             "COMMONNET_ACTIVATION_CODEC", "int8_group")
         if selected in ("float", "uncompressed", "none"):
@@ -169,6 +171,45 @@ class HttpTransport:
         self._active[(name, session_id)] = index
         self._session_network_ms.setdefault((name, session_id), None)
 
+    def begin_benchmark(self):
+        self._bench_rows = {}
+        self._bench_enabled = True
+
+    def _bench_add(self, name, compute=None, network=None, total=None, mode="sequential"):
+        if not self._bench_enabled:
+            return
+        key = (name, mode)
+        row = self._bench_rows.setdefault(key, {"hop": name, "mode": mode, "calls": 0,
+                                               "compute_ms": 0.0, "compute_samples": 0,
+                                               "network_ms": 0.0, "network_samples": 0,
+                                               "total_ms": 0.0, "total_samples": 0})
+        row["calls"] += 1
+        for value, field, count in ((compute, "compute_ms", "compute_samples"), (network, "network_ms", "network_samples"), (total, "total_ms", "total_samples")):
+            if isinstance(value, (int, float)):
+                row[field] += value
+                row[count] += 1
+
+    def benchmark_rows(self):
+        return [dict(row) for row in self._bench_rows.values()]
+
+    def benchmark_rtt(self, calls=3):
+        # Warm client-to-peer RTT, not a claim about downstream peer-to-peer links.
+        import statistics
+        out = []
+        for name in self.urls:
+            times = []
+            try:
+                client, url = self._target(name, self._first_alive(name))
+                for _ in range(calls + 1):
+                    started = time.perf_counter()
+                    client.health(url, timeout=3)
+                    times.append((time.perf_counter() - started) * 1000)
+            except Exception:
+                pass
+            out.append({"hop": name, "rtt_ms": statistics.median(times[1:]) if len(times)>1 else None,
+                        "cold_ms": times[0] if times else None})
+        return out
+
     def _record_network(self, name: str, session_id: str, client: BlockClient, path: str) -> None:
         if not client.timings:
             return
@@ -176,6 +217,8 @@ class HttpTransport:
         if row.get("path") != path or row.get("status") != 200:
             return
         total, server = row.get("total_ms"), row.get("server_ms")
+        if path == "/forward":
+            self._bench_add(name, server, max(total-server, 0.0) if isinstance(total,(int,float)) and isinstance(server,(int,float)) else None, total)
         if isinstance(total, (int, float)) and isinstance(server, (int, float)):
             key = (name, session_id)
             previous = self._session_network_ms.get(key)
@@ -469,6 +512,8 @@ class HttpTransport:
         else:   # a local front computed layers [0, F): the first remote hop gets the hidden state, never the ids
             from commonnet.net.activation_codec import encode_activation
             body["hidden"] = encode_activation(state.get("codec", "float"), hidden)
+        if state.get("timing") and all("chain_timing_v1" in h["caps"] for h in hops):
+            body["timing"] = True
         if sampling is not None:
             body["sampling"] = sampling
         if drafts is not None:
@@ -484,6 +529,16 @@ class HttpTransport:
         client, url = self._target(first["name"], first["index"])
         reply = client.chain(url, body)
         self._record_network(first["name"], state["caller_id"], client, "/chain")
+        rows = reply.pop("timing", [])
+        timing = client.timings[-1] if client.timings else {}
+        total, served = timing.get("total_ms"), timing.get("server_ms")
+        network = max(total-served, 0.0) if isinstance(total,(int,float)) and isinstance(served,(int,float)) else None
+        if rows and [r["layers"] for r in rows] == [h["layers"] for h in state["hops"]]:
+            rows[0]["network_ms"] = network
+            for h, row in zip(state["hops"], rows):
+                self._bench_add(h["name"], row["compute_ms"], row["network_ms"], mode="chain")
+        elif self._bench_enabled:
+            self._bench_add(first["name"], None, network, total, mode="chain opaque")
         return reply
 
     def _chain_restart(self, state, endpoints, error):
@@ -554,7 +609,7 @@ class HttpTransport:
                 raise ValueError("a new chain session must start at zero")
             state = {"hops": self._chain_hops(remote, entry=front is not None), "history": [], "pending_cut": None,
                      "wire_id": "chain-" + uuid.uuid4().hex, "caller_id": session_id, "closed": set(),
-                     "front": front is not None}
+                     "front": front is not None, "timing": self._bench_enabled}
             state["codec"] = self._session_codec(state["hops"])
             self._chain_sessions[session_id] = state
             for hop in state["hops"]:
@@ -584,7 +639,10 @@ class HttpTransport:
         for offset in range(0, len(token_ids), chunk):
             piece = token_ids[offset:offset + chunk]
             cut = state["pending_cut"] if offset == 0 else None
+            local_started = time.perf_counter()
             wire = to_wire(front.forward(session_id, piece, start_pos + offset)) if front is not None else None
+            if front is not None:
+                self._bench_add(FRONT_NAME, (time.perf_counter()-local_started)*1000, 0.0, mode="local")
             body = self._chain_body(state, piece, start_pos + offset, which, sampling, drafts, cut, wire)
             try:
                 reply = self._chain_send(state, body)
@@ -617,9 +675,10 @@ class HttpTransport:
             front = self._front_for(endpoint)
             if output is not None:
                 raise ValueError("the local front does not return token ids")
-            if ids is not None:
-                return front.forward(session_id, list(ids), start_pos)
-            return front.forward_hidden(session_id, hidden, start_pos)
+            started = time.perf_counter()
+            result = front.forward(session_id, list(ids), start_pos) if ids is not None else front.forward_hidden(session_id, hidden, start_pos)
+            self._bench_add(FRONT_NAME, (time.perf_counter()-started)*1000, 0.0, mode="local")
+            return result
         name, key = endpoint.name, (endpoint.name, session_id)
         if key not in self._open:
             self.refresh_replicas(name)

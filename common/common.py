@@ -3523,8 +3523,11 @@ def cmd_benchmark(model: str | None, *, local: bool = False) -> None:
     print()
     completed = failed = 0
     drafted = accepted = 0
+    totals = {}
+    ttfts, durations, speeds = [], [], []
     for index, prompt in enumerate(_BENCHMARK_PROMPTS, 1):
-        body = {"model": model or "auto", "messages": [{"role": "user", "content": prompt}],
+        benchmark_id = secrets.token_hex(12)
+        body = {"benchmark": benchmark_id, "web_search": False, "artifacts": False, "model": model or "auto", "messages": [{"role": "user", "content": prompt}],
                 "max_tokens": 96, "temperature": 0, "stream": True}
         request = urllib.request.Request(base + "/v1/chat/completions", data=json.dumps(body).encode(),
                                          headers={"Content-Type": "application/json"}, method="POST")
@@ -3566,21 +3569,73 @@ def cmd_benchmark(model: str | None, *, local: bool = False) -> None:
             continue
 
         completed += 1
+        elapsed_ms = int((time.monotonic() - started) * 1000)
+        durations.append(elapsed_ms)
+        if ttft_ms is not None:
+            ttfts.append(ttft_ms)
         try:
-            last = (_get_json(base + "/health", timeout=3).get("speculation") or {}).get("last_request") or {}
+            health_data = _get_json(base + "/health", timeout=3)
+            last = (health_data.get("speculation") or {}).get("last_request") or {}
+            report = health_data.get("benchmark") or {}
         except (OSError, ValueError, AttributeError):
-            last = {}
+            last, report = {}, {}
+        tokens = report.get("tokens") if report.get("id") == benchmark_id else None
+        if isinstance(tokens, int) and tokens > 0 and elapsed_ms > 0:
+            speeds.append(tokens * 1000 / elapsed_ms)
+        if report.get("id") == benchmark_id:
+            for row in report.get("hops", []):
+                key = (tuple(row.get("layers") or []), row.get("hop"), row.get("mode"))
+                dest = totals.setdefault(key, dict(row))
+                if dest is not row and dest.get("_counted"):
+                    for field in ("calls", "compute_ms", "compute_samples", "network_ms", "network_samples", "total_ms", "total_samples"):
+                        dest[field] = dest.get(field, 0) + row.get(field, 0)
+                dest["_counted"] = True
         proposed, kept = last.get("proposed") or 0, last.get("accepted") or 0
         drafted += proposed
         accepted += kept
         spec = f"drafts {kept}/{proposed}" if proposed else f"no drafts ({last.get('reason') or 'not reported'})"
-        elapsed_ms = int((time.monotonic() - started) * 1000)
-        print(f"  {index:>2}/10  {word_count:>3} prompt words · TTFT {_fmt_ms(ttft_ms)} · total {_fmt_ms(elapsed_ms)} · {spec}")
+        rate = f" · {tokens * 1000 / elapsed_ms:.1f} tok/s (end-to-end)" if isinstance(tokens,int) and elapsed_ms > 0 else ""
+        print(f"  {index:>2}/10  {word_count:>3} prompt words · TTFT {_fmt_ms(ttft_ms)} · total {_fmt_ms(elapsed_ms)}{rate} · {spec}")
 
     print()
     print(f"{GLYPH_DONE} benchmark finished: {completed} completed, {failed} failed")
     print(dim(f"local speculation: {accepted}/{drafted} accepted draft tokens" if drafted
               else "no draft tokens were reported during this run"))
+    if durations:
+        print(f"  median total {statistics.median(durations):.0f} ms" +
+              (f" · median TTFT {statistics.median(ttfts):.0f} ms" if ttfts else "") +
+              (f" · median end-to-end {statistics.median(speeds):.1f} tok/s" if speeds else ""))
+    if totals:
+        print()
+        print(paper("Where the time went", bold=True))
+        print(dim("Per-call averages; processing includes the local forward and any local queueing."))
+        print(dim("Network overhead includes transport, serialization and the link; not pure RTT."))
+        for key, row in sorted(totals.items(), key=lambda item: (item[0][0] or (999,), str(item[0][1]))):
+            layers, name, mode = key
+            where = f"layers {layers[0]}-{layers[1]}" if len(layers)==2 else name
+            def avg(field, samples):
+                n = row.get(samples, 0)
+                return f"{row.get(field,0)/n:.2f} ms" if n else "unavailable"
+            print(f"  {where} · {row.get('backend') or 'peer'} · {mode} · {row['calls']} calls")
+            print(dim(f"    processing {avg('compute_ms','compute_samples')} · network {avg('network_ms','network_samples')}"))
+            if mode == "chain opaque":
+                print(dim(f"    complete chain round trip {avg('total_ms','total_samples')} (older peers; individual processing unavailable)"))
+    else:
+        print(dim("No per-hop telemetry returned. Update/restart the Common-dev node and its peers."))
+    if completed:
+        print()
+        print(paper("Warm RTT probes (benchmark client → peer)", bold=True))
+        try:
+            probes = _get_json(base + "/benchmark/rtt", timeout=60).get("hops", [])
+            for row in probes:
+                layers = row.get("layers") or []
+                where = f"layers {layers[0]}-{layers[1]}" if len(layers)==2 else row.get("hop")
+                rtt = row.get("rtt_ms")
+                print(f"  {where}: {rtt:.2f} ms" if isinstance(rtt,(int,float)) else f"  {where}: unavailable")
+            if not probes:
+                print(dim("No active peer RTT data."))
+        except (OSError, ValueError, AttributeError):
+            print(dim("RTT probes unavailable."))
     print(dim("Public API metrics refresh on the next node heartbeat, usually within 15 seconds."))
 
 

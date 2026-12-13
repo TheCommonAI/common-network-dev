@@ -275,7 +275,7 @@ class BlockServer:
 
     @property
     def caps(self) -> tuple:
-        extra = ("chain_v1", "chain_private_v1") if self.allow_chain_private else ("chain_v1",)
+        extra = ("chain_v1", "chain_private_v1", "chain_timing_v1") if self.allow_chain_private else ("chain_v1", "chain_timing_v1")
         rtc_caps = ()
         if self._rtc_available():
             from commonnet.net.rtc import CAPABILITY, PRIVATE_CAPABILITY

@@ -390,3 +390,22 @@ class Network:
             except (KeyError, TypeError):
                 pass
         return rows
+
+    def benchmark_report(self, probe=False):
+        transport = self._last_transport
+        if transport is None:
+            return []
+        rows = transport.benchmark_rtt() if probe else transport.benchmark_rows()
+        for row in rows:
+            hop = row["hop"]
+            if hop == "local-front":
+                row.update(layers=[0, self.local_front.end] if self.local_front else None, backend="local", peer="local")
+                continue
+            try:
+                i = int(hop.removeprefix("hop"))
+                primary = self._hops[i].primary
+                row.update(layers=list(self._windows[hop]), backend=primary.get("backend"),
+                           peer=str(primary.get("peer", ""))[:12])
+            except (ValueError, IndexError, KeyError):
+                pass
+        return rows

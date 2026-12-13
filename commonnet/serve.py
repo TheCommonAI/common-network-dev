@@ -159,7 +159,10 @@ def parse_request(body: dict) -> dict:
     search_enabled = body.get("web_search", True)
     if not isinstance(search_enabled, bool):
         raise ApiError(400, "web_search must be a boolean")
-    return {"messages": clean, "max_tokens": max_tokens,
+    benchmark = body.get("benchmark")
+    if benchmark is not None and (not isinstance(benchmark, str) or len(benchmark) > 64):
+        raise ApiError(400, "benchmark must be a short ID")
+    return {"benchmark": benchmark, "messages": clean, "max_tokens": max_tokens,
             "web_search": search_enabled, "artifacts": want_artifacts,
             "temperature": number("temperature", DEFAULT_TEMPERATURE, 0.0, 2.0),
             "top_p": number("top_p", 1.0, 0.0001, 1.0), "seed": number("seed", None, 0, 2 ** 63 - 1, int),
@@ -254,15 +257,15 @@ class NetworkBackend:
         text = self.tokenizer.apply_chat_template(messages, add_generation_prompt=True, tokenize=False, **template_kwargs)
         return self.tokenizer(text, add_special_tokens=False)["input_ids"]
 
-    def stream(self, prompt_ids, max_tokens, temperature, top_p, seed):
+    def stream(self, prompt_ids, max_tokens, temperature, top_p, seed, benchmark=None):
         """An iterator of token ids with .close(). The route and transport are built on the worker thread."""
         tracking = {}
         stream = _WorkerStream(self._worker, self._generate,
-                               (prompt_ids, max_tokens, temperature, top_p, seed, tracking))
+                               (prompt_ids, max_tokens, temperature, top_p, seed, tracking, benchmark))
         stream.speculative_stats = tracking
         return stream
 
-    def _generate(self, prompt_ids, max_tokens, temperature, top_p, seed, tracking=None):
+    def _generate(self, prompt_ids, max_tokens, temperature, top_p, seed, tracking=None, benchmark=None):
         endpoints, planned_transport = self.network.plan()
         signature = self._transport_signature(endpoints, planned_transport)
         if self._route_transport is not None and signature == self._route_signature:
@@ -279,22 +282,43 @@ class NetworkBackend:
             self._route_transport = transport
             self._route_signature = signature
         self.client.transport = transport
-        self.last_spec, self.last_reason, self.last_k = None, None, 0
-        drafter = self.drafter if self.drafter is not None else self._lazy_drafter(endpoints, transport, temperature)
-        if drafter is None:
-            if self.last_reason is None:
-                self.last_reason = self.draft_note
-            yield from self.client.generate_stream(endpoints, prompt_ids, max_tokens, temperature=temperature,
-                                                   top_p=top_p, seed=seed, stop_ids=self.stop_ids)
-            return
-        from commonnet import speculative
-        stats = speculative.SpecStats()
-        self.last_spec, self.last_k = stats, self.draft_k
-        if tracking is not None:
-            tracking["stats"] = stats
-        yield from speculative.generate_stream(self.client, endpoints, prompt_ids, max_tokens, drafter=drafter,
-                                               k=self.draft_k, temperature=temperature, top_p=top_p, seed=seed,
-                                               stop_ids=self.stop_ids, stats=stats)
+        if hasattr(transport, "begin_benchmark"):
+            if benchmark:
+                transport.begin_benchmark()
+            else:
+                transport._bench_enabled = False
+        count = 0
+        def observe(stream):
+            nonlocal count
+            try:
+                for token in stream:
+                    count += 1
+                    yield token
+            finally:
+                close = getattr(stream, "close", None)
+                if close:
+                    close()
+        try:
+            self.last_spec, self.last_reason, self.last_k = None, None, 0
+            drafter = self.drafter if self.drafter is not None else self._lazy_drafter(endpoints, transport, temperature)
+            if drafter is None:
+                if self.last_reason is None:
+                    self.last_reason = self.draft_note
+                yield from observe(self.client.generate_stream(endpoints, prompt_ids, max_tokens, temperature=temperature,
+                                                       top_p=top_p, seed=seed, stop_ids=self.stop_ids))
+                return
+            from commonnet import speculative
+            stats = speculative.SpecStats()
+            self.last_spec, self.last_k = stats, self.draft_k
+            if tracking is not None:
+                tracking["stats"] = stats
+            yield from observe(speculative.generate_stream(self.client, endpoints, prompt_ids, max_tokens, drafter=drafter,
+                                                   k=self.draft_k, temperature=temperature, top_p=top_p, seed=seed,
+                                                   stop_ids=self.stop_ids, stats=stats))
+        finally:
+            if benchmark and hasattr(self.network, "benchmark_report"):
+                self.last_benchmark = {"id": benchmark, "tokens": count, "hops": self.network.benchmark_report()}
+
 
     @staticmethod
     def _transport_signature(endpoints, transport):
@@ -393,6 +417,8 @@ class NetworkBackend:
         if fallback_from:
             status["fallback_from"] = fallback_from
         status["speculation"] = self.speculation()
+        if getattr(self, "last_benchmark", None):
+            status["benchmark"] = self.last_benchmark
         return status
 
 
@@ -456,8 +482,9 @@ class LazyBackend:
     def encode_chat(self, messages, template_kwargs):
         return self._need().encode_chat(messages, template_kwargs)
 
-    def stream(self, prompt_ids, max_tokens, temperature, top_p, seed):
-        return self._need().stream(prompt_ids, max_tokens, temperature, top_p, seed)
+    def stream(self, prompt_ids, max_tokens, temperature, top_p, seed, benchmark=None):
+        kwargs = {"benchmark": benchmark} if benchmark else {}
+        return self._need().stream(prompt_ids, max_tokens, temperature, top_p, seed, **kwargs)
 
     def health(self) -> dict:
         backend = self._backend
@@ -584,6 +611,14 @@ def make_handler(backend, *, max_context: int = DEFAULT_MAX_CONTEXT, metrics=Non
             if path in ("/v1/models", "/models"):
                 self._json(200, {"object": "list", "data": [
                     {"id": backend.model_name, "object": "model", "created": 0, "owned_by": "common-network"}]})
+            elif path == "/benchmark/rtt":
+                if not self._local_browser():
+                    self._json(403, {"error": "local benchmark only"})
+                    return
+                try:
+                    self._json(200, {"hops": backend.network.benchmark_report(probe=True)})
+                except Exception:
+                    self._json(503, {"hops": [], "error": "no active route"})
             elif path == "/health":
                 try:
                     self._json(200, backend.health())
@@ -653,7 +688,8 @@ def make_handler(backend, *, max_context: int = DEFAULT_MAX_CONTEXT, metrics=Non
 
             def generate(prompt_ids):
                 return cleanup.enter_context(closing(backend.stream(
-                    prompt_ids, max_tokens, req["temperature"], req["top_p"], req["seed"])))
+                    prompt_ids, max_tokens, req["temperature"], req["top_p"], req["seed"],
+                    **({"benchmark": req["benchmark"]} if req.get("benchmark") else {}))))
 
             try:
                 if req["artifacts"]:
