@@ -56,15 +56,15 @@ BONSAI_EXPERIMENTAL_IDS = {"common-bonsai-27b-v1", "common-bonsai-2-27b-v1"}
 
 
 def draft_configuration(manifest, environ=None):
-    """Opt-in hybrid proxy drafter; never pretend it is Prism's DSpark/MTP head.
+    """Default-on hybrid proxy drafter; this is not Prism's DSpark/MTP head.
 
-    Only the coordinator needs this flag. The existing protocol and manifest
+    The coordinator can opt out. The existing protocol and manifest
     remain unchanged. Tokenizer equality and peer rollback are checked before use.
     """
     env = os.environ if environ is None else environ
     model = manifest.model
     if (getattr(manifest, "id", None) in BONSAI_EXPERIMENTAL_IDS
-            and env.get("COMMONNET_BONSAI_DRAFT", "").strip().lower() in ("1", "true", "on", "yes")):
+            and env.get("COMMONNET_BONSAI_DRAFT", "1").strip().lower() in ("1", "true", "on", "yes")):
         return None, dict(BONSAI_EXPERIMENTAL_DRAFT_REPOS), True
     return (model.get("no_speculation"), model.get("draft_repos"),
             model.get("speculative_rollback") == "recurrent_rollback_v1")
