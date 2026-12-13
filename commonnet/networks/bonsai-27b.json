@@ -7,20 +7,44 @@
     "repos": {
       "mlx": "prism-ml/Ternary-Bonsai-27B-mlx-2bit",
       "cpu": "prism-ml/Ternary-Bonsai-27B-unpacked",
-      "nf4": "prism-ml/Ternary-Bonsai-27B-unpacked"
+      "nf4": "prism-ml/Ternary-Bonsai-27B-mlx-2bit"
     },
     "client_repo": "prism-ml/Ternary-Bonsai-27B-mlx-2bit",
     "no_speculation": "Ternary Bonsai 27B uses hybrid linear attention and a tokenizer incompatible with the Qwen3-0.6B Common Flash drafter",
     "dtype": {
       "cpu": "bfloat16",
       "nf4": "bfloat16"
+    },
+    "cuda_client_repo": "prism-ml/Ternary-Bonsai-27B-unpacked",
+    "nf4_fallback": {
+      "repo": "prism-ml/Ternary-Bonsai-27B-unpacked",
+      "gib_per_layer": 0.21,
+      "io_gib": 2.5
     }
   },
-  "boundaries": [0, 4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 44, 48, 52, 56, 60, 64],
+  "boundaries": [
+    0,
+    4,
+    8,
+    12,
+    16,
+    20,
+    24,
+    28,
+    32,
+    36,
+    40,
+    44,
+    48,
+    52,
+    56,
+    60,
+    64
+  ],
   "gib_per_layer": {
     "mlx": 0.101,
     "cpu": 0.72,
-    "nf4": 0.21
+    "nf4": 0.115
   },
   "fixed_gib": 0.3,
   "min_replicas": 2,

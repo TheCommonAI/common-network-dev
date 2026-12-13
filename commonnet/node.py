@@ -1067,7 +1067,8 @@ class Node:
             # packed 512 wide, not 4096). Other peers take the embedding, norm and head from their own checkpoint
             # repo, in fp16 on the CPU.
             fmt = "fp16"
-            repo = manifest.repo(self.hw.backend)
+            # Packed CUDA stages use the MLX checkpoint; the CPU chat client still needs the original dense tables.
+            repo = (manifest.model.get("cuda_client_repo") if self.hw.backend == "nf4" else None) or manifest.repo(self.hw.backend)
             if checkpoint is None and repo:
                 from commonnet import hub
                 checkpoint = hub.Hub(repo).fetch(client=True)
@@ -1507,7 +1508,7 @@ def check_backend_supported(manifest: Manifest, hardware: Hardware) -> None:
     """Refuse up front when the network has no checkpoint for this machine's backend (stub peers need none)."""
     if hardware.backend == "stub" or manifest.repo(hardware.backend):
         return
-    names = {"mlx": "Apple silicon (MLX)", "nf4": "NVIDIA GPU (4-bit)", "cpu": "CPU"}
+    names = {"mlx": "Apple silicon (MLX)", "nf4": "NVIDIA GPU (packed 2-bit or NF4)", "cpu": "CPU"}
     have = [b for b in ("mlx", "nf4", "cpu") if manifest.repo(b)]
     supported = ", ".join(names[b] for b in have) or "none"
     raise NodeError(f"{manifest.model.get('name', manifest.id)} (network {manifest.id}) has no {names.get(hardware.backend, hardware.backend)} "

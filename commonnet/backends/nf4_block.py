@@ -142,10 +142,12 @@ class Nf4BlockRange(BlockRange):
         if device.type != "cuda":
             raise RuntimeError(f"NF4 block runs on CUDA only, got device {device}")
 
-        import bitsandbytes as bnb  # noqa: WPS433  (imported after the CUDA check on purpose)
-        from bitsandbytes.nn import Params4bit
-
         reader = CheckpointReader(self.checkpoint_dir)
+        from commonnet.backends.packed2 import is_affine2, load_affine_layer
+        packed2 = is_affine2(reader) and not getattr(reader.config, "hadamard_modules", None)
+        if not packed2:
+            import bitsandbytes as bnb
+            from bitsandbytes.nn import Params4bit
         config = copy.deepcopy(reader.config)
         config._attn_implementation = "sdpa"
         self.config = config
@@ -166,6 +168,15 @@ class Nf4BlockRange(BlockRange):
         layers = []
         for local in range(self.num_local):
             glob = self.start + local
+            if packed2:
+                layer = load_affine_layer(reader, glob, partial(layer_cls, config, layer_idx=glob), device, self.dtype)
+                for mod in (getattr(layer, "self_attn", None), getattr(layer, "linear_attn", None)):
+                    if mod is not None:
+                        mod.layer_idx = local
+                layer.eval()
+                layers.append(layer)
+                torch.cuda.empty_cache()
+                continue
             if getattr(config, "hadamard_modules", None):
                 # Bonsai 2 style Hadamard pack: dequantise the 2-bit projections, then NF4 them (hadamard_torch.py)
                 from commonnet.backends.hadamard_torch import load_pack_layer

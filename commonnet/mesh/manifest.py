@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -106,6 +107,8 @@ class Manifest:
         return list(zip(self.boundaries, self.boundaries[1:]))
 
     def repo(self, backend: str) -> str | None:
+        if backend == "nf4" and self.model.get("nf4_fallback") and os.environ.get("COMMONNET_BONSAI_NF4") == "1":
+            return self.model["nf4_fallback"]["repo"]
         return (self.model.get("repos") or {}).get(backend)
 
     @property
@@ -114,12 +117,16 @@ class Manifest:
 
     def per_layer(self, backend: str) -> float:
         """GiB per layer for `backend`; a backend the manifest does not list is costed at the largest listed."""
+        if backend == "nf4" and self.model.get("nf4_fallback") and os.environ.get("COMMONNET_BONSAI_NF4") == "1":
+            return float(self.model["nf4_fallback"]["gib_per_layer"])
         if backend in self.gib_per_layer:
             return float(self.gib_per_layer[backend])
         return max((float(v) for v in self.gib_per_layer.values()), default=0.0)
 
     def window_gib(self, a: int, b: int, backend: str) -> float:
         io = float(self.io_gib.get(backend, max(self.io_gib.values(), default=0.0)))
+        if backend == "nf4" and self.model.get("nf4_fallback") and os.environ.get("COMMONNET_BONSAI_NF4") == "1":
+            io = float(self.model["nf4_fallback"]["io_gib"])
         ends = (a == 0) + (b == self.boundaries[-1])
         return self.fixed_gib + (b - a) * self.per_layer(backend) + io * ends
 

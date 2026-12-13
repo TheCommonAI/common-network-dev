@@ -36,7 +36,10 @@ def load_text_config(checkpoint_dir: str):
         return AutoConfig.from_pretrained(checkpoint_dir)
     if mt.startswith("qwen3_5"):
         cfg = AutoConfig.from_pretrained(checkpoint_dir)
-        return getattr(cfg, "text_config", cfg)
+        text = getattr(cfg, "text_config", cfg)
+        if isinstance(raw.get("quantization"), dict):
+            text.quantization = raw["quantization"]
+        return text
     return Qwen3Config.from_pretrained(checkpoint_dir)
 
 

@@ -192,6 +192,11 @@ class EndIO:
                     return client4._MlxHadamard(reader.weight_map, base, kind, reader.config.hidden_size)
                 return client4._MlxQuantized.from_prequantized(reader.weight_map, base, kind, bits, group)
             return client4._MlxQuantized(reader.load([name])[name], kind, bits, group)
+        if packed and self.backend == "nf4" and not reader.has(base + ".signs"):
+            from commonnet.backends.packed2 import is_affine2, PackedAffine2, PackedEmbedding
+            if is_affine2(reader):
+                table = PackedAffine2.from_checkpoint(reader, name, device=self.device, dtype=self.dtype)
+                return PackedEmbedding(table) if kind == "embed" else table
         if reader.has(name + ".absmax"):
             if kind == "embed" or self.backend != "nf4":
                 raise MissingTensors("this backend cannot load an NF4-packed end table")
