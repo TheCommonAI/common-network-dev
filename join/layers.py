@@ -243,6 +243,9 @@ class JoinDisplay:
                 self.node_up = True
                 self.shard = None
                 self.update(95 if self.api or not self.route_ready else 100)
+            elif line.startswith("Guest access link saved to "):
+                if not self.debug:
+                    self.say(line)
             elif line == "chat API ready":
                 self.chat_ready = True
                 self.update(100 if self.route_ready else 95)
@@ -876,3 +879,4 @@ def run(network: str | None, extra: list[str] | None = None, *, dry_run: bool = 
             child.stdout.close()
         for sig, handler in previous.items():
             signal.signal(sig, handler)
+

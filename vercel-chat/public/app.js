@@ -1,6 +1,17 @@
 "use strict";
 const el = id => document.getElementById(id);
 let history = [], active = null, available = false;
+const params = new URLSearchParams(location.hash.slice(1));
+const host = params.get("host"), key = params.get("key");
+const guest = typeof host === "string" && /^[a-z0-9-]+\.trycloudflare\.com$/.test(host) &&
+  typeof key === "string" && /^[A-Za-z0-9_-]{43}$/.test(key);
+const malformed = !!location.hash && !guest;
+function networkFetch(path, options = {}) {
+  const headers = new Headers(options.headers);
+  if (guest) headers.set("Authorization", "Bearer " + key);
+  return fetch((guest ? "https://" + host : "") + path, {...options, headers,
+    redirect:"error", referrerPolicy:"no-referrer", credentials:"omit"});
+}
 const promptBox = el("prompt"), send = el("send"), stop = el("stop"), feedback = el("feedback");
 function controls() {
   send.disabled = !!active || !available;
@@ -9,13 +20,15 @@ function controls() {
 }
 async function status() {
   try {
-    const response = await fetch("/api/status", {cache:"no-store"});
+    if (malformed) throw new Error("Invalid guest link");
+    const response = await networkFetch("/api/status", {cache:"no-store"});
+    if (response.status === 401) { available=false; el("dot").classList.remove("online"); el("network").textContent="Guest key expired"; controls(); return; }
     const data = await response.json();
     available = data.available === true;
     el("dot").classList.toggle("online", available);
-    el("network").textContent = available ? ((data.model || "Common") + " · online") : data.stages ? "Waiting for layer coverage" : "Network offline";
+    el("network").textContent = available ? ((data.model || "Common") + " · online") : data.stages ? "Waiting for layer coverage" : guest ? "Host offline" : "Guest link required";
   } catch {
-    available = false; el("dot").classList.remove("online"); el("network").textContent = "Network offline";
+    available = false; el("dot").classList.remove("online"); el("network").textContent = malformed ? "Invalid guest link" : guest ? "Host offline" : "Guest link required";
   }
   controls();
 }
@@ -56,7 +69,7 @@ el("composer").addEventListener("submit", async e => {
   const answer=message("assistant",""); feedback.textContent="Connecting to the network…";
   let completed=false;
   try {
-    const result=await fetch("/api/chat",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({messages:requestHistory}),signal:controller.signal});
+    const result=await networkFetch("/api/chat",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({messages:requestHistory}),signal:controller.signal});
     if(!result.ok){let error=await result.json().catch(()=>({}));throw new Error(error.error||"Network request failed.");}
     const reader=result.body.getReader(), decoder=new TextDecoder(); let buffer="";
     try {

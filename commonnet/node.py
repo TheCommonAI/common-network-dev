@@ -394,7 +394,7 @@ class Node:
                  resign_s: float = RESIGN_SECONDS, rebalance_s: float = REBALANCE_SECONDS,
                  cooldown_s: float = MOVE_COOLDOWN_SECONDS, gossip_s: float | None = None, clock=time.time,
                  status: StatusFile | None = None, status_s: float = STATUS_SECONDS,
-                 api_port: int | None = None, api_backend=None, no_draft: bool = False,
+                 api_port: int | None = None, api_backend=None, no_draft: bool = False, guest: bool = False,
                  fixed_window: tuple[int, int] | None = None,
                  direct=None, state_dir=None, decider=None, gateway=None, local_front=None, dht_bootstrap=(), dht_port=None, directory_fallback=True):
         # direct (a commonnet.direct.DirectConfig) turns on direct mode: DHT discovery, a TLS block server on a
@@ -445,6 +445,7 @@ class Node:
         self._status, self.status_s = status, status_s
         self._status_window: tuple[int, int] | None = None
         self._api_port, self._api_backend = api_port, api_backend
+        self.guest = guest
         self.no_draft = no_draft
         self._api: dict | None = None  # {"port": int, "ready": bool} once --api is on
         self._api_server = None
@@ -1210,6 +1211,9 @@ class Node:
         self._spawn(server.serve_forever, "node-api")
         self.log(f"chat API on http://127.0.0.1:{self._api_port}/v1 (loading the client part in the background)")
         self._spawn(lambda: self._load_api_backend(lazy, network), "node-api-load")
+        if self.guest:
+            from commonnet.guest import serve_guest
+            self._spawn(lambda: serve_guest(self._api_port, self._stop, self.state_dir, self.log, self._tunnel_opener()), "guest-access")
         self.write_status()
 
     API_RETRY_SECONDS = 30.0
@@ -1581,6 +1585,7 @@ def build_parser() -> argparse.ArgumentParser:
                    help=f"where to write the status JSON the desktop app reads every 2 s (or set {STATUS_ENV}; "
                         "default: ~/.common-network-dev/net/status.json)")
     p.add_argument("--no-draft", action="store_true", help="Turn off speculative decoding in the local chat API (on by default for greedy requests on models that support it; same as COMMONNET_DRAFT=0)")
+    p.add_argument("--guest", action="store_true", help="Create a private-key guest chat link (requires --api)")
     p.add_argument("--api", nargs="?", const=DEFAULT_API_PORT, default=None, type=int, metavar="PORT",
                    help=f"also serve the OpenAI-compatible chat API on 127.0.0.1:PORT (default {DEFAULT_API_PORT}) "
                         "from this process. The client part of the model (about 1 GB for Qwen3-8B) loads in the background")
@@ -1698,8 +1703,11 @@ def _main(args) -> int:
         return 2
     # The rendezvous directory: COMMONNET_GATEWAY, else the production gateway. Stub (test) nodes use none unless named.
     gateway = mesh_directory.gateway_url(default=None if args.stub else mesh_directory.DEFAULT_GATEWAY)
+    if args.guest and args.api is None:
+        print("error: --guest requires --api", file=sys.stderr)
+        return 2
     node = Node(manifest, seeds, identity, hardware, port=args.port, stub=args.stub, tunnel=not args.no_tunnel,
-                advertise=args.advertise, status=status, api_port=args.api, no_draft=args.no_draft, fixed_window=fixed_window,
+                advertise=args.advertise, status=status, api_port=args.api, no_draft=args.no_draft, guest=args.guest, fixed_window=fixed_window,
                 direct=direct, state_dir=directory, gateway=gateway, local_front=local_front,
                 dht_bootstrap=args.bootstrap, dht_port=args.dht_port, directory_fallback=not args.dht_only)
 
@@ -1723,3 +1731,4 @@ def _main(args) -> int:
 
 if __name__ == "__main__":
     sys.exit(main())
+

@@ -1510,6 +1510,8 @@ def _service_argv(args: argparse.Namespace) -> list[str]:
             argv += [f"--nodes={args.nodes}"]
         if args.no_update:
             argv += ["--no-update"]
+        if getattr(args, "guest", False):
+            argv += ["--guest"]
         if getattr(args, "no_api", False):
             argv += ["--no-api"]
         argv += _resource_flags(args)
@@ -2068,6 +2070,7 @@ def main() -> None:
     parser.add_argument("--local-front", metavar="N|auto|on|off", default=None, help="With the layer network: also hold the first layers (N = a stage boundary; on = first stage; auto = only when fast and memory fits) in the chat client, so prompts stay local and the first network hop disappears. Auto is the default; use off or COMMONNET_LOCAL_FRONT=off to disable. It can use about 1 GB for Qwen3-8B and helps this machine's own chat")
     parser.add_argument("--no-draft", action="store_true", help="With the layer network: turn off speculative decoding in the local chat API (same as COMMONNET_DRAFT=0)")
     parser.add_argument("--no-api", action="store_true", help="With the layer network: do not serve the local chat API (on by default, so `common-dev ask` and chat apps work). Saves the ~1 GB client part of the model")
+    parser.add_argument("--guest", action="store_true", help="Create an authenticated guest chat link for this node")
     parser.add_argument("--api", nargs="?", const=11441, default=None, type=int, metavar="PORT", help="With --network: also serve an OpenAI-compatible chat API on 127.0.0.1:PORT (default 11441) from the same process, so a desktop app or any OpenAI-style client can chat with the network. The client part of the model (about 1 GB for Qwen3-8B) loads in the background")
     parser.add_argument("--no-direct", action="store_true", help="With the layer network: tunnel only, never try a direct connection (peers are still found through the gateway directory)")
     parser.add_argument("--auto-direct", action="store_true", help=argparse.SUPPRESS)  # old installed services
@@ -2161,6 +2164,8 @@ def main() -> None:
     fell_back = mode == "legacy" and not explicit_legacy  # plain join on a machine the layer network cannot use
     if defaulted:
         args.network = ""  # the default: the built-in network
+    if args.guest and (mode != "network" or args.no_api or args.remove_permanent):
+        parser.error("--guest requires a layer network with its chat API enabled")
     if args.api is not None and (mode != "network" or args.remove_permanent):
         parser.error("--api is only used with the layer network (--network, or a plain join on a machine that can serve it)")
     if args.no_direct and args.direct:
@@ -2211,6 +2216,8 @@ def main() -> None:
             for name in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS", "VECLIB_MAXIMUM_THREADS"):
                 os.environ[name] = str(args.cpu_threads)
         node_args = [] if args.api is None else ["--api", str(args.api)]
+        if args.guest:
+            node_args += ["--guest"]
         if args.nodes is not None:
             node_args += ["--nodes", str(args.nodes)]
         if args.no_draft:
@@ -2580,3 +2587,4 @@ if __name__ == "__main__":
         main()
     else:
         cli(main)
+
