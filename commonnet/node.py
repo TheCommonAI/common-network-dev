@@ -78,6 +78,7 @@ TUNNEL_RETRY_SECONDS = 30.0
 # expire it; on resume, refresh discovery and repair a stale tunnel promptly.
 RESUME_GAP_SECONDS = 45.0
 VRAM_RESERVE_GIB = 1.5
+BONSAI_FIXED_VRAM_RESERVE_GIB = 0.5
 MAC_MEMORY_FRACTION = 0.62
 CPU_AVAILABLE_FRACTION = 0.6  # a CPU-only machine offers min(60% of free RAM, 50% of total RAM)
 CPU_TOTAL_FRACTION = 0.5
@@ -99,6 +100,7 @@ class Hardware:
     gib: float    # memory this node offers for its layers
     name: str
     speed: float = 0.0  # rough compute in GFLOP/s, measured at join by probe_speed; 0.0 when unknown
+    free_vram_gib: float | None = None
 
 
 SPEED_PROBE_SECONDS = 0.5
@@ -243,12 +245,32 @@ def detect_hardware(system: str | None = None, machine: str | None = None, memsi
     if found:
         free_mib, name = found
         gib = max(0.0, free_mib / 1024 - VRAM_RESERVE_GIB)
-        return Hardware("nf4", round(gib, 2), name or "NVIDIA GPU")
+        return Hardware("nf4", round(gib, 2), name or "NVIDIA GPU", free_vram_gib=free_mib / 1024)
     mem = meminfo(system or platform.system())
     if not mem:
         raise NodeError("could not read how much memory this machine has, so it cannot size a CPU window. "
                         "The layer network serves on Apple silicon, NVIDIA, or a CPU with enough RAM.")
     return Hardware("cpu", cpu_gib(*mem), f"CPU ({os.cpu_count() or '?'} cores)")
+
+
+def fixed_bonsai_budget(manifest, hardware, window, explicit_budget=False):
+    """Permit an explicitly selected packed Bonsai slice to use spare VRAM.
+
+    Automatic placement and the unpacked NF4 fallback retain the larger reserve.
+    This is an estimate, not a guarantee of runtime fit.
+    """
+    if (explicit_budget or hardware.backend != "nf4" or hardware.free_vram_gib is None
+            or manifest.id != "common-bonsai-27b-v1" or not window
+            or not manifest.is_window(*window)
+            or os.environ.get("COMMONNET_BONSAI_NF4") == "1"):
+        return hardware
+    need = manifest.window_gib(*window, hardware.backend)
+    ceiling = hardware.free_vram_gib - BONSAI_FIXED_VRAM_RESERVE_GIB
+    if hardware.gib < need <= ceiling:
+        # Round upward so the same estimate cannot fail on a decimal boundary.
+        import math
+        return replace(hardware, gib=math.ceil(need * 100) / 100)
+    return hardware
 
 
 def fetch_manifest(seed: str) -> Manifest:
@@ -1679,11 +1701,10 @@ def _main(args) -> int:
         else:
             hardware = detect_hardware()
             if args.backend:
-                hardware = Hardware(args.backend, hardware.gib, hardware.name)
+                hardware = replace(hardware, backend=args.backend)
             if args.stage_gib:
-                hardware = Hardware(hardware.backend, args.stage_gib, hardware.name)
+                hardware = replace(hardware, gib=args.stage_gib)
             hardware = replace(hardware, speed=probe_speed(hardware.backend))
-        print(preflight.progress(1, f"checking this machine: {hardware.name}, {hardware.gib:.2f} GiB to offer"), flush=True)
         check_backend_supported(manifest, hardware)
         fixed_window = None
         if args.layers:
@@ -1691,6 +1712,13 @@ def _main(args) -> int:
             if not m:
                 raise NodeError(f"--layers wants a window like 27-36, got {args.layers!r}")
             fixed_window = (int(m.group(1)), int(m.group(2)))
+        original_budget = hardware.gib
+        hardware = fixed_bonsai_budget(manifest, hardware, fixed_window, explicit_budget=args.stage_gib is not None)
+        if hardware.free_vram_gib is not None:
+            print(f"NVIDIA free VRAM: {hardware.free_vram_gib:.2f} GiB; planning budget: {hardware.gib:.2f} GiB.", flush=True)
+        if hardware.gib > original_budget:
+            print("Warning: using the smaller packed-Bonsai reserve for your explicit slice; runtime memory still needs to fit.", flush=True)
+        print(preflight.progress(1, f"checking this machine: {hardware.name}, {hardware.gib:.2f} GiB to offer"), flush=True)
         if args.local_front is None and localfront.ENV not in os.environ:
             local_front = "auto"
         else:
@@ -1731,4 +1759,5 @@ def _main(args) -> int:
 
 if __name__ == "__main__":
     sys.exit(main())
+
 

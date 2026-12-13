@@ -48,6 +48,28 @@ TORCH_DRAFT = "Qwen/Qwen3-0.6B"
 _USE_NETWORK_GATEWAY = object()
 
 
+BONSAI_EXPERIMENTAL_DRAFT_REPOS = {
+    "mlx": "mlx-community/Qwen3.5-0.8B-4bit",
+    "torch": "Qwen/Qwen3.5-0.8B",
+}
+BONSAI_EXPERIMENTAL_IDS = {"common-bonsai-27b-v1", "common-bonsai-2-27b-v1"}
+
+
+def draft_configuration(manifest, environ=None):
+    """Opt-in hybrid proxy drafter; never pretend it is Prism's DSpark/MTP head.
+
+    Only the coordinator needs this flag. The existing protocol and manifest
+    remain unchanged. Tokenizer equality and peer rollback are checked before use.
+    """
+    env = os.environ if environ is None else environ
+    model = manifest.model
+    if (getattr(manifest, "id", None) in BONSAI_EXPERIMENTAL_IDS
+            and env.get("COMMONNET_BONSAI_DRAFT", "").strip().lower() in ("1", "true", "on", "yes")):
+        return None, dict(BONSAI_EXPERIMENTAL_DRAFT_REPOS), True
+    return (model.get("no_speculation"), model.get("draft_repos"),
+            model.get("speculative_rollback") == "recurrent_rollback_v1")
+
+
 def build_default_drafter(target_tokenizer, repos=None):
     """(drafter, repo): MlxDrafter when mlx_lm imports, else TorchDrafter. Raises if neither can load."""
     repos = repos or {}
@@ -218,9 +240,9 @@ class NetworkBackend:
 
         self.client = self._worker.submit(load).result()
         self.draft_k, self.drafter, self.draft_note = draft_k, None, "off"
-        no_spec = manifest.model.get("no_speculation")
-        self.draft_repos = manifest.model.get("draft_repos")
-        self.recurrent_rollback = manifest.model.get("speculative_rollback") == "recurrent_rollback_v1"
+        no_spec, self.draft_repos, self.recurrent_rollback = draft_configuration(manifest)
+        if no_spec:
+            self.draft_note = f"off: {no_spec}"[:300]
         # Default-on speculation: the drafter loads on the first eligible request, not at startup.
         self.auto_draft = bool(auto_draft) and not draft and not no_spec and draft_enabled()
         self._auto_failed = False
@@ -963,3 +985,4 @@ def main(argv=None) -> int:
 
 if __name__ == "__main__":
     sys.exit(main())
+
