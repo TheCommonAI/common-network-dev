@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en-AU">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="theme-color" content="#242320">
+<meta name="robots" content="noindex">
+<title>Common. — Guest chat</title>
+<link rel="stylesheet" href="/style.css">
+<script defer src="/app.js"></script>
+</head>
+<body>
+<div class="shell">
+  <header>
+    <a class="brand" href="/">Common<span>.</span></a>
+    <div class="status" role="status"><span class="dot" id="dot"></span><span id="network">Checking network…</span></div>
+    <button id="new" class="secondary" type="button">New chat <span aria-hidden="true">+</span></button>
+  </header>
+  <main>
+    <div class="intro" id="intro">
+      <p class="eyebrow">COMMON NETWORK / GUEST ACCESS</p>
+      <h1>Intelligence<br>in common<span>.</span></h1>
+      <p>Chat with an AI running across computers on the Common network. No installation or model hosting required.</p>
+      <div class="suggestions">
+        <button type="button">Explain something interesting about space.</button>
+        <button type="button">Help me brainstorm an idea.</button>
+      </div>
+    </div>
+    <section id="messages" aria-label="Conversation" role="log" aria-live="polite"></section>
+    <div class="bottom">
+      <p id="feedback" role="status"></p>
+      <form id="composer">
+        <textarea id="prompt" aria-label="Message Common" rows="2" placeholder="Message Common…" maxlength="4000" required></textarea>
+        <button id="send" type="submit" aria-label="Send message">↑</button>
+        <button id="stop" type="button" hidden>Stop</button>
+      </form>
+      <p class="note">Experimental · Responses are processed by network peers. Don't share private information.</p>
+    </div>
+  </main>
+  <footer><span>COMMON AI INC.</span><span>DEVELOPMENT NETWORK</span></footer>
+</div>
+</body>
+</html>
