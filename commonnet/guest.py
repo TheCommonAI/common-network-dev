@@ -1,6 +1,13 @@
 #!/usr/bin/env python3
 """Public guest chat gateway for a local Common-dev inference client."""
+import argparse
 import hmac
+import signal
+import subprocess
+import sys
+import tempfile
+import urllib.request
+import urllib.error
 import secrets
 import os
 import re
@@ -156,7 +163,7 @@ class Handler(BaseHTTPRequestHandler):
         conn = None
         started = False
         try:
-            payload = json.dumps({"messages": clean, "stream": True, "max_tokens": MAX_TOKENS, "temperature": 0.7, "artifacts": False, "web_search": False})
+            payload = json.dumps({"messages": clean, "stream": True, "max_tokens": MAX_TOKENS, "temperature": 0, "artifacts": False, "web_search": False})
             conn, response = self.upstream("POST", "/v1/chat/completions", payload, timeout=90)
             if response.status != 200:
                 return self.json_response(503, {"error": "The model is not available or the network has incomplete layer coverage."})
@@ -183,7 +190,7 @@ class Handler(BaseHTTPRequestHandler):
             if conn: conn.close()
             self.server.slots.release()
 
-def serve_guest(api_port, stop, directory, log, opener):
+def serve_guest(api_port, stop, directory, log, opener, *, on_link=None):
     """Opt-in separate restricted ingress. Never expose the raw local chat API."""
     path = Path(directory) / "guest-link.txt"
     server = None
@@ -209,12 +216,17 @@ def serve_guest(api_port, stop, directory, log, opener):
             f.write(link + "\n")
         published = True
         log(f"Guest access link saved to {path}")
+        if on_link is not None:
+            on_link(link, public, server.token, stop, proc)
         while not stop.wait(1):
             if proc.poll() is not None:
                 log("Warning: guest tunnel closed; restart with --guest to create a new link.")
                 break
     except (Exception, SystemExit) as e:
         log(f"Warning: guest access could not start ({type(e).__name__}); normal node operation continues.")
+        if on_link is not None and isinstance(e, RuntimeError):
+            log(str(e))
+        return False
     finally:
         if published:
             path.unlink(missing_ok=True)
@@ -228,3 +240,110 @@ def serve_guest(api_port, stop, directory, log, opener):
             if thread is not None:
                 server.shutdown()
             server.server_close()
+    return published
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def check_ready(port):
+    """Only permit sharing the actual healthy model on loopback."""
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+    with opener.open(f"http://127.0.0.1:{port}/health", timeout=5) as response:
+        data = json.load(response)
+    stages = data.get("stages") or []
+    if data.get("ready") is not True or not stages or any(s.get("peers", 0) < 1 for s in stages):
+        raise RuntimeError("Model is not ready or has incomplete layer coverage.")
+    return data
+
+
+def open_guest_tunnel(local_url, port, stop):
+    """Quick tunnel with bounded, cancellable startup and no raw API exposure."""
+    proc = subprocess.Popen(["cloudflared", "tunnel", "--url", local_url,
+                             "--http-host-header", f"127.0.0.1:{port}"],
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    found = []
+    def read():
+        for line in proc.stdout:
+            match = re.search(r"https://(?!api\.)[a-z0-9-]+\.trycloudflare\.com", line.lower())
+            if match and not found:
+                found.append(match.group(0))
+    threading.Thread(target=read, daemon=True).start()
+    deadline = time.monotonic() + 40
+    try:
+        while not stop.is_set() and time.monotonic() < deadline:
+            if found:
+                return proc, found[0]
+            if proc.poll() is not None:
+                break
+            stop.wait(0.2)
+        raise RuntimeError("Cloudflare did not create a guest tunnel.")
+    except BaseException:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+        raise
+
+
+def display_verified_link(link, public, token, stop, proc):
+    """Probe the real public endpoint with the browser's origin and key."""
+    opener = urllib.request.build_opener(NoRedirect())
+    request = urllib.request.Request(public.rstrip("/") + "/api/status",
+        headers={"Origin": ORIGIN, "Authorization": "Bearer " + token})
+    preflight = urllib.request.Request(public.rstrip("/") + "/api/chat", method="OPTIONS",
+        headers={"Origin": ORIGIN, "Access-Control-Request-Method": "POST",
+                 "Access-Control-Request-Headers": "authorization,content-type"})
+    deadline = time.monotonic() + 60
+    while not stop.is_set() and time.monotonic() < deadline and proc.poll() is None:
+        try:
+            with opener.open(request, timeout=5) as response:
+                status = json.load(response)
+                if status.get("available") is True and response.headers.get("Access-Control-Allow-Origin") == ORIGIN:
+                    with opener.open(preflight, timeout=5) as cors:
+                        allowed = cors.headers.get("Access-Control-Allow-Headers", "").lower()
+                        if cors.headers.get("Access-Control-Allow-Origin") != ORIGIN or "authorization" not in allowed or "content-type" not in allowed:
+                            raise ValueError("Guest browser preflight failed")
+                    print("\nGuest chat ready. Share this entire link:\n" + link +
+                          "\n\nKeep this terminal open. Ctrl+C revokes guest access.", flush=True)
+                    return
+        except (OSError, ValueError):
+            pass
+        stop.wait(2)
+    raise RuntimeError("Guest tunnel could not be verified; check the model and internet connection.")
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="Share a healthy Common-dev node with guests.")
+    parser.add_argument("--api-port", type=int, required=True)
+    parser.add_argument("--check", action="store_true")
+    args = parser.parse_args(argv)
+    if not 1 <= args.api_port <= 65535:
+        parser.error("invalid API port")
+    try:
+        data = check_ready(args.api_port)
+    except (OSError, ValueError, RuntimeError) as e:
+        print(f"Guest chat not ready: {e}", file=sys.stderr)
+        print("Check common-dev status and ensure all model layers are online.", file=sys.stderr)
+        return 1
+    print(f"Model ready: {data.get('model') or 'Common'} ({data.get('peers', '?')} peers).", flush=True)
+    if args.check:
+        return 0
+    stop = threading.Event()
+    def shutdown(*_):
+        stop.set()
+    signal.signal(signal.SIGINT, shutdown)
+    signal.signal(signal.SIGTERM, shutdown)
+    print("Opening authenticated guest tunnel...", flush=True)
+    with tempfile.TemporaryDirectory(prefix="common-guest-") as directory:
+        return 0 if serve_guest(args.api_port, stop, directory, print,
+            lambda local, port: open_guest_tunnel(local, port, stop),
+            on_link=display_verified_link) else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+

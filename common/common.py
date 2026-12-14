@@ -18,6 +18,8 @@ Usage:
     common-dev                         then type /benchmark to send ten measured prompts in sequence
     common-dev peers                   who else is on the network right now
     common-dev status                  this node: health, layers, requests served
+    common-dev guest                   share a ready node via a browser chat link
+    common-dev guest --check           verify local model readiness without opening a tunnel
     common-dev waitlist join           show that the dev waitlist is disabled
     common-dev waitlist                show that the dev waitlist is disabled
     common-dev waitlist --watch        show that the dev waitlist is disabled
@@ -534,6 +536,7 @@ LAUNCHER_FILES = {
     "runtime.py": "join/runtime.py",
     "layers.py": "join/layers.py",
     "chat.py": "chat/chat.py",
+    "guest.py": "commonnet/guest.py",
 }
 _LAUNCHER_CURRENT = False
 
@@ -554,7 +557,7 @@ def _fetch_update_bundle() -> dict[str, bytes]:
     try:
         with tarfile.open(fileobj=io.BytesIO(archive), mode="r:gz") as tar:
             for member in tar.getmembers():
-                # Only read the six named regular files; never extract archive paths.
+                # Only read the named regular files; never extract archive paths.
                 source = member.name.partition("/")[2]
                 if source not in wanted or not member.isfile():
                     continue
@@ -2929,6 +2932,25 @@ def _write_bytes_safely(path: Path, data: bytes) -> None:
         raise
 
 
+def cmd_guest(rest) -> None:
+    """Run the guest gateway independently of the already-running node."""
+    if rest not in ([], ["--check"]):
+        print("Usage: common-dev guest [--check]", file=sys.stderr)
+        raise SystemExit(2)
+    status, health = _read_layer_status()
+    api = (status or {}).get("api") or {}
+    if health != "up" or not api.get("port"):
+        print("Guest chat needs a joined node with its chat API enabled. Run common-dev status.", file=sys.stderr)
+        raise SystemExit(1)
+    source = Path(__file__).resolve()
+    checkout = source.parent.parent / "commonnet" / "guest.py"
+    guest = checkout if source.parent.name == "common" and checkout.is_file() else source.parent / "guest.py"
+    if not guest.is_file():
+        print("Guest launcher missing. Run common-dev update and try again.", file=sys.stderr)
+        raise SystemExit(1)
+    _exec([sys.executable, str(guest), "--api-port", str(api["port"]), *rest])
+
+
 def cmd_join_or_serve(verb: str, gateway: str, args: argparse.Namespace, extra_model: str | None = None) -> None:
     utility_flags = {"--check", "--controls", "--remove-permanent", "--help", "-h", "--list-catalogue"}
     if not utility_flags.intersection(args.rest or []) and not _waitlist_join_ready(getattr(args, "json", False), defer_launch=True):
@@ -3904,6 +3926,8 @@ def main() -> None:
     elif args.verb == "test":
         args = _parse_test_flags(args)
         cmd_test(args.gateway.rstrip("/"), args)
+    elif args.verb == "guest":
+        cmd_guest(args.rest or [])
     elif args.verb == "join":
         cmd_join_or_serve("join", gateway, args)
     elif args.verb == "rpc":
@@ -4012,4 +4036,5 @@ def cli(run=None) -> None:
 
 if __name__ == "__main__":
     cli()
+
 
