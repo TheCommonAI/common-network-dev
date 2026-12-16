@@ -1,6 +1,7 @@
 import io
 import json
 import threading
+import time
 import unittest
 from contextlib import redirect_stdout
 from unittest.mock import Mock, patch
@@ -45,3 +46,49 @@ class GuestLaunchTests(unittest.TestCase):
         handler.do_POST()
         handler.upstream.assert_not_called()
         self.assertEqual(handler.json_response.call_args.args[0],401)
+
+
+class GuestStreamTests(unittest.TestCase):
+    def handler(self):
+        handler = object.__new__(guest.Handler)
+        handler.wfile = io.BytesIO()
+        return handler
+
+    def test_complete_stream_and_heartbeat_between_frames(self):
+        class DelayedResponse(io.BytesIO):
+            def readline(self, n):
+                line = super().readline(n)
+                if line == b"\n":
+                    time.sleep(0.04)
+                return line
+        data = b'data: {"choices":[{"delta":{"content":"One of"}}]}\n\ndata: [DONE]\n\n'
+        handler = self.handler()
+        with patch.object(guest, "HEARTBEAT_SECONDS", 0.01):
+            handler.relay_stream(DelayedResponse(data))
+        actual = handler.wfile.getvalue()
+        self.assertIn(b": keep-alive\n\n", actual)
+        self.assertEqual(actual.replace(b": keep-alive\n\n", b""), data)
+
+    def test_early_eof_is_not_success(self):
+        handler = self.handler()
+        with self.assertRaisesRegex(ValueError, "without"):
+            handler.relay_stream(io.BytesIO(b'data: {"choices":[]}\n\n'))
+
+    def test_partial_event_not_forwarded(self):
+        handler = self.handler()
+        with self.assertRaisesRegex(ValueError, "incomplete"):
+            handler.relay_stream(io.BytesIO(b'data: {"choices":[]}\n'))
+        self.assertEqual(handler.wfile.getvalue(), b"")
+
+    def test_heartbeats_do_not_mask_idle_model(self):
+        class StalledResponse(io.BytesIO):
+            def readline(self, n):
+                line = super().readline(n)
+                if not line:
+                    time.sleep(0.1)
+                return line
+        handler = self.handler()
+        with patch.object(guest, "MODEL_IDLE_SECONDS", 0.03), patch.object(guest, "HEARTBEAT_SECONDS", 0.01):
+            with self.assertRaises(TimeoutError):
+                handler.relay_stream(StalledResponse(b'data: {"choices":[]}\n\n'))
+        self.assertIn(b": keep-alive", handler.wfile.getvalue())

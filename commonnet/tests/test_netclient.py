@@ -181,6 +181,22 @@ class NetworkTests(unittest.TestCase):
         self.assertEqual(asked, ["http://peer.example"])
         self.assertIn("http://127.0.0.1:1", net.seeds)  # the manifest's own seeds are added
 
+    def test_forced_route_refresh_queries_other_seeds_after_live_peer_answers(self):
+        table = FakeTable()
+        first = record("first", "http://first", "token", (0, 2))
+        second = record("second", "http://second", "token", (2, 4))
+        table.merge_many([first])
+        asked = []
+        def exchange(tbl, url, timeout):
+            asked.append(url)
+            if url == second["url"]:
+                tbl.merge_many([second])
+        net = Network(seeds=[first["url"], second["url"]], manifest=MANIFEST,
+                      table=table, exchange=exchange, now=lambda: NOW)
+        route = net.route()
+        self.assertEqual([h.window for h in route], [(0, 2), (2, 4)])
+        self.assertIn(second["url"], asked)
+
     def test_status_shows_coverage_per_stage(self):
         peers = Peers(self)
         net = self.network([peers.add("a1", (0, 2))])
