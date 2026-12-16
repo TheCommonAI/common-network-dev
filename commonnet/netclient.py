@@ -232,11 +232,14 @@ class Network:
         self._last_refresh = self._clock()
         known = [r["url"] for r in table.live() if r.get("url")]
         sources = random.sample(known, min(SEED_FANOUT, len(known)))
-        tail = [u for u in self.seeds + self._cached if u not in sources]
+        tail = list(dict.fromkeys(u for u in self.seeds + self._cached if u not in sources))
+        # Forced repair probes explicit seeds plus a bounded sample of stale cached URLs.
+        if force:
+            tail = [u for u in tail if u in self.seeds] + [u for u in tail if u not in self.seeds][:SEED_FANOUT]
         answered, errors = 0, []
         for url in sources + tail:
-            if answered and url in tail:
-                break  # seeds and cached peers are only for when the live peers did not answer
+            if answered and url in tail and not force:
+                break  # ordinary refresh is cheap; a forced route repair must also query other seeds
             try:
                 self._exchange(table, url, self.timeout)
                 answered += 1
