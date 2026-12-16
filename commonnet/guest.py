@@ -196,7 +196,7 @@ class Handler(BaseHTTPRequestHandler):
                 try:
                     line = lines.get(timeout=10)
                 except queue.Empty:
-                    self.wfile.write(b": keep-alive\\n\\n")
+                    self.wfile.write(b": keep-alive\n\n")
                     self.wfile.flush()
                     continue
                 if line is None:
@@ -208,16 +208,22 @@ class Handler(BaseHTTPRequestHandler):
                 self.wfile.write(line)
                 self.wfile.flush()
                 if line.strip() == b"data: [DONE]":
-                    self.wfile.write(b"\\n")
+                    self.wfile.write(b"\n")
                     self.wfile.flush()
                     completed = True
                     break
             if not completed and time.monotonic() >= deadline:
-                self.wfile.write(b'data: {"error":{"message":"The model response exceeded the 30 minute guest limit."}}\\n\\n')
+                self.wfile.write(b'data: {"error":{"message":"The model response exceeded the 30 minute guest limit."}}\n\n')
                 self.wfile.flush()
-        except (OSError, http.client.HTTPException):
+        except (OSError, http.client.HTTPException, ValueError) as error:
             if not started:
                 try: self.json_response(503, {"error": "Cannot reach the Common-dev model. Try again later."})
+                except OSError: pass
+            else:
+                try:
+                    detail = "The model stream was interrupted. Please retry."
+                    self.wfile.write(("data: " + json.dumps({"error": {"message": detail}}) + "\n\n").encode())
+                    self.wfile.flush()
                 except OSError: pass
         finally:
             if conn: conn.close()
