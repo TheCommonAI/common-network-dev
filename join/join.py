@@ -1471,6 +1471,15 @@ SYSTEMD_UNIT = "common-dev-join.service"
 SCHTASKS_NAME = "CommonNetworkDevJoin"
 
 
+def _proxy_flags(args: argparse.Namespace, *, service: bool = False) -> list[str]:
+    advertise = getattr(args, "advertise", None)
+    if advertise is None:
+        return []
+    port = "--listen-port" if service else "--port"
+    flags = [f"--advertise={advertise}", f"{port}={args.listen_port}"]
+    return flags if service else ["--no-tunnel", *flags]
+
+
 def _direct_flags(args: argparse.Namespace) -> list[str]:
     """The --direct options as `commonnet.node` flags, in `--name=value` form. Empty unless --direct was given."""
     if not getattr(args, "direct", False):
@@ -1529,6 +1538,7 @@ def _service_argv(args: argparse.Namespace) -> list[str]:
             argv += [f"--local-front={args.local_front}"]
         if getattr(args, "no_direct", False):
             argv.append("--no-direct")
+        argv += _proxy_flags(args, service=True)
         if getattr(args, "direct", False):
             argv += _direct_flags(args)
         else:
@@ -2075,6 +2085,8 @@ def main() -> None:
     parser.add_argument("--no-direct", action="store_true", help="With the layer network: tunnel only, never try a direct connection (peers are still found through the gateway directory)")
     parser.add_argument("--auto-direct", action="store_true", help=argparse.SUPPRESS)  # old installed services
     parser.add_argument("--direct", action="store_true", help="With the layer network (experimental): force serving over TLS on a public address, found through a DHT. A plain join already tries a direct WebRTC path and falls back to a tunnel; --no-direct skips that. See docs/layer-network.md")
+    parser.add_argument("--advertise", metavar="URL", help="Advertise an existing HTTPS reverse proxy and skip the automatic peer tunnel")
+    parser.add_argument("--listen-port", type=int, metavar="N", help="Loopback port targeted by the proxy used with --advertise")
     parser.add_argument("--dht-only", action="store_true", help="Disable Railway peer discovery; use DHT and explicit seeds")
     parser.add_argument("--bootstrap", action="append", default=[], metavar="HOST:PORT", help="DHT bootstrap node to join through (repeatable)")
     parser.add_argument("--direct-port", type=int, default=None, metavar="N", help="With --direct: the TCP port to serve on (default: any free port; set it when you forward a port by hand)")
@@ -2170,6 +2182,18 @@ def main() -> None:
         parser.error("--api is only used with the layer network (--network, or a plain join on a machine that can serve it)")
     if args.no_direct and args.direct:
         parser.error("--no-direct and --direct contradict each other")
+    if args.advertise is not None or args.listen_port is not None:
+        from urllib.parse import urlsplit
+        try:
+            proxy = urlsplit(args.advertise or "")
+            valid_proxy = proxy.scheme == "https" and proxy.hostname and proxy.username is None and proxy.password is None
+            valid_proxy = valid_proxy and proxy.path in ("", "/") and not proxy.query and not proxy.fragment
+            if proxy.port == 0:
+                valid_proxy = False
+        except ValueError:
+            valid_proxy = False
+        if mode != "network" or args.direct or not valid_proxy or not 1 <= (args.listen_port or 0) <= 65535:
+            parser.error("--advertise requires a layer network, an HTTPS origin, and --listen-port from 1 to 65535")
     if (args.direct or args.bootstrap or args.public_ip or args.external_port or args.dht_port is not None
             or args.direct_port is not None or args.no_tunnel_fallback) and mode != "network":
         parser.error("--direct and its options are only used with the layer network (--network, or a plain join on a machine that can serve it)")
@@ -2229,6 +2253,7 @@ def main() -> None:
         if args.local_front:
             node_args += ["--local-front", args.local_front]
         node_args += _resource_flags(args)
+        node_args += _proxy_flags(args)
         node_args += _direct_flags(args)
         # Direct mode with no network named: the built-in manifest and the DHT, no seed URL (name one with --network URL)
         run_network_member(args.network or ("dht" if args.direct and args.nodes is None else None), node_args, debug=args.debug)

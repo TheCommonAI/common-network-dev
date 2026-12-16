@@ -19,6 +19,7 @@ import torch
 from commonnet.net.activation_codec import CODEC_CAPABILITY
 from commonnet.net.client import BlockClient, BlockError, RemoteError, Unreachable
 from commonnet.net.protocol import DTYPE_WIDTH, MAX_REQUEST_BYTES, Tensor
+from commonnet.recurrent import CAPABILITY as RECURRENT_ROLLBACK
 
 _NP = {"float16": np.float16, "float32": np.float32}
 _TORCH = {"float16": torch.float16, "float32": torch.float32}
@@ -117,8 +118,7 @@ class HttpTransport:
         self._active: dict[tuple[str, str], int] = {}
         self._history: dict[tuple[str, str], list] = {}
         self._dead: dict[tuple[str, int], float] = {}
-        self._truncate_ok: dict[str, bool] = {}
-        self._caps: dict[str, tuple] = {}
+        self._truncate_ok: dict[tuple, bool] = {}
         self._pending_cut: dict[tuple[str, str], int] = {}
         self._chain_sessions: dict[str, dict] = {}
         self._chain_caps: dict[tuple, tuple] = {}
@@ -346,9 +346,12 @@ class HttpTransport:
                 if not self._front_for(ep).can_truncate:
                     return False
                 continue
-            cached = self._truncate_ok.get(ep.name)
+            client, url, key = self._health_target(ep)
+            info = self._chain_caps.get(key)
+            if info is not None and RECURRENT_ROLLBACK in info[2]:
+                continue
+            cached = self._truncate_ok.get(key)
             if cached is None:
-                client, url = self._target(ep.name, self._first_alive(ep.name))
                 try:
                     client.truncate(url, "probe-" + uuid.uuid4().hex[:16], 0)
                     cached = True
@@ -356,7 +359,7 @@ class HttpTransport:
                     cached = e.status == 404 and "no endpoint" not in e.message
                 except BlockError:
                     cached = False
-                self._truncate_ok[ep.name] = cached
+                self._truncate_ok[key] = cached
             if not cached:
                 return False
         return True
@@ -414,22 +417,32 @@ class HttpTransport:
                 self._recover(name, session_id, index, e)  # replays the truncated history: nothing more to cut
                 return
 
+    def _health_target(self, endpoint, index=None):
+        if index is None:
+            index = self._first_alive(endpoint.name)
+        client, url = self._target(endpoint.name, index)
+        return client, url, (endpoint.name, index, url, endpoint.start, endpoint.end)
+
+    def _peer_health(self, client, url, key):
+        info = self._chain_caps.get(key)
+        if info is None:
+            info = client.health_info(url)
+            if info[0] != key[-2:]:
+                raise ValueError("peer serves a different layer window")
+            self._chain_caps[key] = info
+        return info
+
     def capabilities(self, endpoint) -> tuple:
-        """What the server for this endpoint advertises in /health (ids_in, head_out). Empty for an old server or on
-        any failure, so the caller falls back to the original protocol. Cached per endpoint name."""
+        """Capabilities for the selected peer and layer window. An unsuccessful probe can be retried."""
         if endpoint.name == FRONT_NAME:
             front = self._front_for(endpoint)
             caps = tuple(getattr(front.block, "caps", ()) or ())
             return tuple(dict.fromkeys(caps + (("ids_in", "chain_v1") if front.has_ids else ())))
-        cached = self._caps.get(endpoint.name)
-        if cached is None:
-            client, url = self._target(endpoint.name, self._first_alive(endpoint.name))
-            try:
-                cached = tuple(client.health_caps(url))
-            except Exception:
-                cached = ()
-            self._caps[endpoint.name] = cached
-        return cached
+        try:
+            client, url, key = self._health_target(endpoint)
+            return self._peer_health(client, url, key)[2]
+        except (BlockError, ValueError, KeyError):
+            return ()
 
     def _front_for(self, endpoint):
         front = self.local_front
@@ -467,14 +480,8 @@ class HttpTransport:
                 raise ValueError("chain route must start at zero and cover contiguous layers")
             previous = ep.end
             index = self._first_alive(ep.name)
-            client, url = self._target(ep.name, index)
-            key = (ep.name, index, url, ep.start, ep.end)
-            info = self._chain_caps.get(key)
-            if info is None:
-                info = client.health_info(url)
-                if info[0] != (ep.start, ep.end):
-                    raise ValueError("chain peer serves a different layer window")
-                self._chain_caps[key] = info
+            client, url, key = self._health_target(ep, index)
+            info = self._peer_health(client, url, key)
             caps = info[2]
             if CAPABILITY not in caps:
                 raise ValueError("a route peer does not support chain forwarding")

@@ -83,6 +83,20 @@ class SavedResourceChoices(unittest.TestCase):
 
 
 class DirectLauncherCompatibility(unittest.TestCase):
+    def test_external_proxy_survives_a_service_restart(self):
+        url = "https://peer.example.test"
+        argv = join._service_argv(service_args(advertise=url, listen_port=7471, no_direct=True))
+        with mock.patch.object(sys, "argv", argv[1:]), \
+                mock.patch.object(join, "choose_mode", return_value="network"), \
+                mock.patch.object(join, "run_network_member") as foreground, \
+                mock.patch.object(join, "print"):
+            join.main()
+        flags = foreground.call_args.args[1]
+        self.assertIn("--no-tunnel", flags)
+        self.assertIn(f"--advertise={url}", flags)
+        self.assertIn("--port=7471", flags)
+        self.assertIn("--no-rtc", flags)
+
     def test_old_direct_launcher_command_stays_foreground_without_reinstalling(self):
         with mock.patch.object(sys, "argv", ["join.py", "--no-update"]), \
                 mock.patch.object(join, "choose_mode", return_value="network"), \

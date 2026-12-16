@@ -101,7 +101,7 @@ def build_block(start: int, end: int, backend: str | None = None, checkpoint: st
     if backend == "mlx":
         from commonnet.backends.mlx_block import MlxBlockRange, OnWorkerThread
         # MLX streams are per-thread and the server runs each request on a new thread.
-        extra = {}
+        extra = {"gdn_kernel": env.get("COMMONNET_MLX_GDN_KERNEL") == "1"}
         if env.get("COMMONNET_DTYPE"):
             import mlx.core as mx
             extra["dtype"] = getattr(mx, env["COMMONNET_DTYPE"])

@@ -30,8 +30,8 @@ def build_parser():
     p.add_argument("--prompt-lens", help="with --live: comma list of prompt lengths in tokens (default 16,256,1024)")
     p.add_argument("--checkpoint", help="with --live: local client checkpoint (default: the manifest's client_repo)")
     p.add_argument("--client-format", choices=["mlx4", "fp16", "fp32"], default="mlx4", help="with --live")
-    p.add_argument("--draft", nargs="?", const="mlx-community/Qwen3-0.6B-4bit", default=None, metavar="MODEL",
-                   help="with --live: also run the Common Flash speculative path with this drafter model")
+    p.add_argument("--draft", nargs="?", const="", default=None, metavar="MODEL",
+                   help="with --live: compare speculative decoding using the network's drafter or MODEL")
     p.add_argument("--draft-k", type=int, default=8, help="with --live --draft: tokens drafted per round")
     p.add_argument("--no-keepalive", action="store_true", help="close the HTTP connection after every request")
     p.add_argument("--sweep", action="store_true", help="the full sweep: stages, RTT, hidden size, keep-alive, failover")
@@ -91,10 +91,10 @@ def run_live_cli(args, make_client=None) -> int:
     else:
         cases = list(live.DEFAULT_CASES)
     make_client = make_client or live.real_client_factory(
-        args.checkpoint, client_format=args.client_format, draft=bool(args.draft), draft_model=args.draft,
+        args.checkpoint, client_format=args.client_format, draft=args.draft is not None, draft_model=args.draft,
         draft_k=args.draft_k)
     report = live.run_live(args.live, make_client=make_client, bootstrap=args.bootstrap, cases=cases, repeats=args.repeats,
-                           draft=bool(args.draft), draft_k=args.draft_k)
+                           draft=args.draft is not None, draft_k=args.draft_k)
     print(live.format_report(report))
     print()
     print(live.one_line(report))

@@ -63,6 +63,9 @@ class _Tap:
     def __len__(self):
         return len(self.rows)
 
+    def __getitem__(self, index):
+        return self.rows[index]
+
 
 class Recording:
     """While active, every BlockClient created copies its timing rows into .sink."""
@@ -159,12 +162,30 @@ def generate_once(net, client, ids, new_tokens: int, *, drafter=None, draft_k: i
                 marks.append(len(rec.sink))
         finally:
             transport.shutdown()
+        finished = time.perf_counter()
         rows = list(rec.sink)
         wall_s = (stamps[-1] if stamps else time.perf_counter()) - t0
         owners = {}
         for (name, index), blk in transport._clients.items():
             owners[id(blk)] = (int(name.removeprefix("hop")), index)
-    out = {"tokens": tokens, "wall_s": wall_s, "mode": stats.mode or "plain", "stats": stats}
+    decode_s = stamps[-1] - stamps[0] if len(stamps) > 1 else 0.0
+    rpc = {}
+    for i, row in enumerate(rows):
+        if row["owner"] not in owners:
+            continue
+        hop, replica = owners[row["owner"]]
+        phase = "first_output" if not marks or i < marks[0] else "decode" if i < marks[-1] else "cleanup"
+        operation = row["path"].split("?", 1)[0]
+        key = (phase, hop, replica, operation, row["transport"], row["status"])
+        totals = rpc.setdefault(key, {"phase": phase, "hop": hop, "replica_index": replica,
+                                      "operation": operation, "transport": row["transport"],
+                                      "status": row["status"], "calls": 0, "total_ms": 0.0})
+        totals["calls"] += 1
+        totals["total_ms"] += row["total_ms"]
+    out = {"tokens": tokens, "wall_s": wall_s, "mode": stats.mode or "plain", "stats": stats,
+           "first_output_ms": (stamps[0] - t0) * 1000 if stamps else None,
+           "cleanup_ms": (finished - stamps[-1]) * 1000 if stamps else None, "rpc": list(rpc.values()),
+           "decode_tok_s": (len(stamps) - 1) / decode_s if decode_s > 0 else None}
     if drafter is not None:
         return out
     steps, prev_t, prev_mark = [], t0, 0
@@ -240,7 +261,8 @@ def run_case(net, client, route, rtts, prompt_len, new_tokens, *, ids, repeats, 
     prefill["tok_s"] = 1000.0 * prompt_len / prefill["ms_mean"] if prefill["steps"] else float("nan")
     return {"prompt_len": prompt_len, "new": new_tokens, "repeats": repeats,
             "generated": [len(g["tokens"]) for g in gens], "prefill": prefill, "decode": decode,
-            "first_run_ids": gens[0]["tokens"][:64]}
+            "first_run_ids": gens[0]["tokens"][:64],
+            "request_timings": [{k: g[k] for k in ("first_output_ms", "cleanup_ms", "rpc")} for g in gens]}
 
 
 def run_speculative(net, client, ids, new_tokens, *, drafter, draft_k, run=None, stop_ids=None) -> dict:
@@ -253,6 +275,9 @@ def run_speculative(net, client, ids, new_tokens, *, drafter, draft_k, run=None,
         return {"skipped": st.mode or "plain"}
     # tok/s over the whole generation (prefill included) for both, so the two are comparable
     return {"plain_tok_s": len(plain["tokens"]) / plain["wall_s"], "spec_tok_s": len(spec["tokens"]) / spec["wall_s"],
+            "plain_decode_tok_s": plain["decode_tok_s"], "spec_decode_tok_s": spec["decode_tok_s"],
+            "plain_request_timings": {k: plain[k] for k in ("first_output_ms", "cleanup_ms", "rpc")},
+            "spec_request_timings": {k: spec[k] for k in ("first_output_ms", "cleanup_ms", "rpc")},
             "speedup": (len(spec["tokens"]) / spec["wall_s"]) / (len(plain["tokens"]) / plain["wall_s"]),
             "acceptance": st.acceptance, "rounds": st.rounds, "drafted": st.drafted, "accepted": st.accepted,
             "same_output_as_plain": spec["tokens"] == plain["tokens"]}
@@ -404,9 +429,11 @@ def real_client_factory(checkpoint: str | None, *, client_format: str = "mlx4", 
     """make_client for run_live: NetworkBackend (the one `commonnet.serve` uses), run on its own worker thread."""
     def make(net):
         import torch
-        from commonnet.serve import NetworkBackend
+        from commonnet.serve import DEFAULT_DRAFT, NetworkBackend, draft_configuration
+        _, repos, _ = draft_configuration(net.manifest)
+        model = draft_model or (repos or {}).get("mlx", DEFAULT_DRAFT)
         backend = NetworkBackend(net, checkpoint, fmt=client_format, hidden_dtype=torch.float32,
-                                 draft=(draft_model or "mlx-community/Qwen3-0.6B-4bit") if draft else None,
+                                 draft=model if draft else None,
                                  draft_k=draft_k)
         if draft and backend.drafter is None:
             print(f"speculative path unavailable: {backend.draft_note}")

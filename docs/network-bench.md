@@ -171,6 +171,10 @@ What it prints:
 - Per hop: peer, layers, backend, host, calls, `total_ms`, `server_ms`, network ms, connection reuse %, KB per call, and
   **RTT**: the bare `GET /health` round trip on a warm connection (median of 5, first call in the JSON). Network ms well
   above RTT means serialisation, queueing or a slow tunnel, not the link itself.
+- The JSON also lists time to first model output, cleanup time, and RPC counts and durations per hop, operation,
+  transport, and status. The RPC phase shows whether the call ran before the first output, between outputs,
+  or after the last output. These measurements start inside the inference client. Measure public guest ingress
+  separately to include browser-facing DNS, TLS, and gateway latency.
 - `--draft`: the same prompts run plain and speculative (greedy, temperature 0); tok/s of each, acceptance, and whether
   the output is identical. It is skipped, with the reason, if the drafter does not load or a server cannot roll back.
 - JSON in `bench-results/live-<timestamp>.json` (hosts without paths or query strings, no tokens).

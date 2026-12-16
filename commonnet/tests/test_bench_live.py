@@ -3,10 +3,14 @@ import io
 import json
 import unittest
 from contextlib import redirect_stdout
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 from commonnet.bench import __main__ as cli
 from commonnet.bench import live
 from commonnet.bench.synth import OracleDrafter, SynthClient
+from commonnet.mesh.manifest import Manifest
 
 
 def synth_factory(cluster, drafter_accept=None):
@@ -88,12 +92,28 @@ class LiveTest(unittest.TestCase):
         r = live.run_speculative(net, client, ids(8), 12, drafter=drafter, draft_k=4)
         self.assertTrue(r["same_output_as_plain"])
         self.assertGreater(r["acceptance"], 0.9)
+        self.assertGreater(r["plain_decode_tok_s"], 0)
+        self.assertGreater(r["spec_decode_tok_s"], 0)
+        timing = r["spec_request_timings"]
+        self.assertGreater(timing["first_output_ms"], 0)
+        self.assertGreaterEqual(timing["cleanup_ms"], 0)
+        phases = {row["phase"] for row in timing["rpc"]}
+        self.assertTrue({"first_output", "decode", "cleanup"}.issubset(phases))
 
     def test_speculative_skipped_without_drafter(self):
         rep = live.run_live(self.cluster.seed_url, make_client=synth_factory(self.cluster), cases=((4, 3),),
                             repeats=1, draft=True, log=lambda *_: None, settle_s=0.1)
         self.assertIn("skipped", rep["speculative"][0])
         self.assertIn("skipped", live.format_report(rep))
+
+
+class DrafterSelectionTest(unittest.TestCase):
+    def test_bonsai_live_benchmark_uses_the_manifest_drafter(self):
+        manifest = Manifest.load(Path(live.__file__).resolve().parents[1] / "networks" / "bonsai-27b.json")
+        net = SimpleNamespace(manifest=manifest)
+        with patch("commonnet.serve.NetworkBackend") as backend:
+            live.real_client_factory(None, draft=True, draft_k=4)(net)
+        self.assertEqual(backend.call_args.kwargs["draft"], "mlx-community/Qwen3.5-0.8B-4bit")
 
 
 class SinglePeerTest(unittest.TestCase):

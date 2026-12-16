@@ -75,6 +75,7 @@ class MlxBlockRange(RecurrentRollback):
     bits: int | None = 4  # None keeps the linears unquantized (a correctness check)
     dtype: mx.Dtype = mx.float16
     require_metal: bool = True
+    gdn_kernel: bool = False
     layer_types_ok: bool = field(init=False, default=True)
 
     def __post_init__(self):
@@ -180,6 +181,9 @@ class MlxBlockRange(RecurrentRollback):
                 if bits is not None:
                     nn.quantize(blk, group_size=group_size, bits=bits)
             blk.set_dtype(self.dtype)
+            if self.qwen35 and self.gdn_kernel:
+                # MLX-LM selects the fused recurrent Metal kernel in inference mode.
+                blk.eval()
             mx.eval(blk.parameters())
             self.loaded_names += [prefix + k for k in keys]
             self.layers.append(blk)
@@ -213,13 +217,6 @@ class MlxBlockRange(RecurrentRollback):
             if sess.length != start_pos:
                 raise ValueError(f"session {session_id!r} holds {sess.length} tokens, got start_pos={start_pos}")
 
-        if q_len == 1:
-            mask = None
-        elif start_pos == 0:
-            mask = "causal"
-        else:
-            mask = create_causal_mask(q_len, start_pos)
-
         if self.qwen35:
             # one mask per kind: full attention uses a causal mask, linear attention a (usually None) ssm mask
             lin = [i for i in range(self.num_local) if self.layer_is_linear[self.start + i]]
@@ -229,6 +226,12 @@ class MlxBlockRange(RecurrentRollback):
             for i, (blk, cache) in enumerate(zip(self.layers, sess.caches)):
                 x = blk(x, ssm_mask if blk.is_linear else fa_mask, cache)
         else:
+            if q_len == 1:
+                mask = None
+            elif start_pos == 0:
+                mask = "causal"
+            else:
+                mask = create_causal_mask(q_len, start_pos)
             for blk, cache in zip(self.layers, sess.caches):
                 x = blk(x, mask, cache)
         sess.length += q_len
