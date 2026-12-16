@@ -297,7 +297,7 @@ def open_guest_tunnel(local_url, port, stop):
                 found.append(match.group(0))
 
     threading.Thread(target=read, daemon=True).start()
-    deadline = time.monotonic() + 45
+    deadline = time.monotonic() + 120
     try:
         while not stop.is_set() and time.monotonic() < deadline:
             if found:
