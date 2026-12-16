@@ -142,6 +142,13 @@ class EnvelopeRoundTrip(unittest.TestCase):
                 with self.assertRaises(ProtocolError):
                     protocol.check_layers(bad)
 
+    def test_recurrent_rollback_capability_survives_health_wire(self):
+        from commonnet.recurrent import CAPABILITY
+        wire = protocol.encode_health((0, 8), "mlx", ("chain_v1", CAPABILITY, "unknown"))
+        self.assertEqual(protocol.decode_health(wire), ((0, 8), "mlx"))
+        self.assertEqual(protocol.decode_health_caps(wire), ("chain_v1", CAPABILITY))
+        self.assertEqual(protocol.decode_health_caps(protocol.encode_health((0, 8), "mlx")), ())
+
     def test_ok_reply(self):
         protocol.decode_ok(protocol.encode_ok())
         with self.assertRaises(ProtocolError):
