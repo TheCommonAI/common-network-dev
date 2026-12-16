@@ -5,6 +5,7 @@ dequantized and passed to the device's GEMM. No bitsandbytes re-quantization.
 This is a memory-first implementation, not a fused CUDA kernel.
 """
 from __future__ import annotations
+import os
 import torch
 from torch import nn
 from torch.nn import functional as F
@@ -39,6 +40,9 @@ class PackedAffine2(nn.Module):
         self.register_buffer("scales", scales.to(device), persistent=False)
         self.register_buffer("biases", biases.to(device), persistent=False)
         self.register_buffer("shifts", torch.tensor([0,2,4,6], dtype=torch.uint8, device=device),persistent=False)
+        self.scales = self.scales.contiguous()
+        self.biases = self.biases.contiguous()
+        self.fused_cuda = self.packed.is_cuda and os.environ.get("COMMONNET_PACKED2_CUDA", "0") == "1"
 
     @classmethod
     def from_checkpoint(cls, reader, name, *, device, dtype):
@@ -58,6 +62,11 @@ class PackedAffine2(nn.Module):
     def forward(self, x):
         if x.shape[-1] != self.in_features:
             raise ValueError("packed linear input width mismatch")
+        if self.fused_cuda:
+            from commonnet.backends.packed2_cuda import forward
+            result = forward(self, x)
+            if result is not None:
+                return result
         dtype=x.dtype
         return torch.cat([F.linear(x,self._decode(self.packed[a:a+TILE_ROWS],self.scales[a:a+TILE_ROWS],self.biases[a:a+TILE_ROWS],dtype))
                           for a in range(0,self.out_features,TILE_ROWS)],dim=-1)
