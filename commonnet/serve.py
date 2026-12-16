@@ -428,8 +428,13 @@ class NetworkBackend:
                                            else type(d).__name__)
         st = self.last_spec
         last = {"k": self.last_k, "proposed": st.drafted if st else 0, "accepted": st.accepted if st else 0}
+        if st is not None:
+            last.update(mode=st.mode, rounds=st.rounds, emitted=st.emitted, wall_s=st.wall_s,
+                        acceptance=st.acceptance)
         if self.last_reason:
             last["reason"] = self.last_reason
+        elif st is not None and st.mode.startswith("plain: "):
+            last["reason"] = st.mode.removeprefix("plain: ")
         return {"enabled": bool(self.auto_draft or d is not None), "note": self.draft_note, "drafter": kind,
                 "last_request": last}
 
@@ -547,8 +552,11 @@ class _WorkerStream:
         self._future = worker.submit(self._run, fn, args)
 
     def _run(self, fn, args):
-        gen = fn(*args)
+        gen = None
         try:
+            if self._cancel.is_set():
+                return
+            gen = fn(*args)
             for item in gen:
                 if self._cancel.is_set():
                     break
@@ -556,8 +564,13 @@ class _WorkerStream:
         except BaseException as e:  # reaches the caller through the queue
             self._queue.put(e)
         finally:
-            gen.close()
-            self._queue.put(_END)
+            try:
+                if gen is not None:
+                    gen.close()
+            except BaseException as e:
+                self._queue.put(e)
+            finally:
+                self._queue.put(_END)
 
     def __iter__(self):
         return self
