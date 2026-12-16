@@ -281,6 +281,22 @@ class ChainValidation(unittest.TestCase):
             _connect_resolved(conn, True)
         connect.assert_not_called()
 
+    def test_chain_negotiation_falls_back_for_private_dns_destinations(self):
+        endpoints = [BlockEndpoint("first", 0, 2), BlockEndpoint("last", 2, 4)]
+        tr = HttpTransport({"first": "https://first.example",
+                            "last": "https://last.example"}, token=None)
+        self.addCleanup(tr.shutdown)
+        def health(client, url):
+            return ((0, 2), None, ("ids_in", "chain_v1")) if "first" in url else (
+                (2, 4), None, ("head_out", "chain_v1"))
+        for ips, expected in [(("100.92.169.98",), False), (("192.168.1.1",), False),
+                              (("8.8.8.8", "127.0.0.1"), False), (("8.8.8.8",), True)]:
+            addresses = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, 443)) for ip in ips]
+            with self.subTest(ips=ips), mock.patch.object(BlockClient, "health_info", autospec=True,
+                      side_effect=health), mock.patch("commonnet.net.client.dns.resolve", return_value="last.example"), \
+                      mock.patch("socket.getaddrinfo", return_value=addresses):
+                self.assertEqual(tr.chain_route(endpoints), expected)
+
     def test_reply_cannot_smuggle_hidden_tensor_or_inconsistent_verification(self):
         for reply in ({"ids": [1], "data": "hidden"}, {"ids": [1], "accepted": 2, "next": 1},
                       {"ids": [1], "accepted": 0, "next": 2}, {"ids": [True]}):

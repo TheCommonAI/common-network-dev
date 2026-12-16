@@ -488,8 +488,20 @@ class HttpTransport:
         if ("ids_in" not in hops[0]["caps"] and not entry) or "head_out" not in hops[-1]["caps"]:
             raise ValueError("chain end peers must hold the embedding and output head")
         for current, following in zip(hops, hops[1:]):
+            allow_private = "chain_private_v1" in current["caps"]
             check_hop({k: following[k] for k in ("url", "token", "pin", "layers")},
-                      allow_private="chain_private_v1" in current["caps"])
+                      allow_private=allow_private)
+            if not allow_private:
+                # A hostname can resolve to a private address (e.g. a tailnet peer).
+                # Do not start a chained KV session that its forwarding peer would
+                # reject. The ordinary client-mediated path can reach this peer.
+                # Connection-time checks still prevent DNS rebinding on forwarding.
+                from commonnet.net.client import public_chain_address
+                parts = urlsplit(following["url"])
+                try:
+                    public_chain_address(parts.hostname, parts.port or 443)
+                except OSError as exc:
+                    raise ValueError("chain destination is not publicly reachable") from exc
         return hops
 
     def chain_route(self, endpoints) -> bool:
