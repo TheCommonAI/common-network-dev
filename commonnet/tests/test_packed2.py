@@ -41,3 +41,22 @@ class Packed2Tests(unittest.TestCase):
         x=torch.randn(3,256,device='cuda',dtype=torch.bfloat16)
         torch.testing.assert_close(layer(x),torch.nn.functional.linear(x,dense.to('cuda',torch.bfloat16)),rtol=.02,atol=.1)
         self.assertTrue(layer.packed.is_cuda)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "requires NVIDIA CUDA")
+    def test_fused_cuda_matches_dense_and_preserves_stream(self):
+        import importlib.util
+        if importlib.util.find_spec("cupy") is None:
+            self.skipTest("requires CuPy NVRTC")
+        words, scales, biases, dense = example(rows=517, cols=384)
+        for dtype in (torch.float16, torch.bfloat16, torch.float32):
+            with patch.dict("os.environ", {"COMMONNET_PACKED2_CUDA": "1"}):
+                layer = PackedAffine2(words, scales, biases, device="cuda", dtype=dtype)
+            self.assertTrue(layer.fused_cuda)
+            stream = torch.cuda.Stream()
+            with torch.cuda.stream(stream):
+                for n in (1, 2, 4, 8, 9):
+                    x = torch.randn(1, n, 384, device="cuda", dtype=dtype)
+                    expected = torch.nn.functional.linear(x, dense.to("cuda", dtype))
+                    actual = layer(x)
+                    torch.testing.assert_close(actual, expected, rtol=.02, atol=.125)
+            stream.synchronize()
