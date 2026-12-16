@@ -11,12 +11,13 @@ import urllib.error
 import secrets
 import os
 import re
+import shutil
 import urllib.parse
 import http.client
 import json
 import threading
 import time
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -207,7 +208,7 @@ def serve_guest(api_port, stop, directory, log, opener, *, on_link=None):
         if stop.is_set():
             return
         u = urllib.parse.urlsplit(public)
-        if u.scheme != "https" or not re.fullmatch(r"[a-z0-9-]+\.trycloudflare\.com", u.netloc) or u.path not in ("", "/") or u.query or u.fragment:
+        if u.scheme != "https" or not (re.fullmatch(r"[a-z0-9-]+\.trycloudflare\.com", u.netloc) or re.fullmatch(r"[a-z0-9-]+(?:\.[a-z0-9-]+)*\.ts\.net", u.netloc)) or u.path not in ("", "/") or u.query or u.fragment:
             raise ValueError("unexpected guest tunnel address")
         link = ORIGIN + "/#host=" + u.hostname + "&key=" + server.token
         # Keep the bearer key out of ordinary join logs and status JSON.
@@ -224,8 +225,7 @@ def serve_guest(api_port, stop, directory, log, opener, *, on_link=None):
                 break
     except (Exception, SystemExit) as e:
         log(f"Warning: guest access could not start ({type(e).__name__}); normal node operation continues.")
-        if on_link is not None and isinstance(e, RuntimeError):
-            log(str(e))
+        log(f"Guest tunnel detail: {e}")
         return False
     finally:
         if published:
@@ -258,19 +258,46 @@ def check_ready(port):
     return data
 
 
+def _tailscale_cli():
+    candidates = []
+    found = shutil.which("tailscale")
+    if found:
+        candidates.append(Path(found))
+    if sys.platform == "darwin":
+        candidates.append(Path("/Applications/Tailscale.app/Contents/MacOS/Tailscale"))
+    elif sys.platform == "win32":
+        candidates.extend([
+            Path(os.environ.get("ProgramFiles", "C:\\Program Files")) / "Tailscale" / "tailscale.exe",
+            Path(os.environ.get("ProgramFiles(x86)", "C:\\Program Files (x86)")) / "Tailscale" / "tailscale.exe",
+        ])
+    else:
+        candidates.extend([Path("/usr/bin/tailscale"), Path("/usr/local/bin/tailscale")])
+    return next((str(path) for path in candidates if path.is_file()), None)
+
+
 def open_guest_tunnel(local_url, port, stop):
-    """Quick tunnel with bounded, cancellable startup and no raw API exposure."""
-    proc = subprocess.Popen(["cloudflared", "tunnel", "--url", local_url,
-                             "--http-host-header", f"127.0.0.1:{port}"],
-                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    """Public Tailscale Funnel for the restricted guest proxy, never the raw chat API."""
+    cli = _tailscale_cli()
+    if not cli:
+        raise RuntimeError("Tailscale CLI not found. Install Tailscale to open a public guest link.")
+    try:
+        proc = subprocess.Popen([cli, "funnel", "--https=443", local_url],
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                text=True, bufsize=1)
+    except OSError as exc:
+        raise RuntimeError(f"Could not start Tailscale Funnel: {exc}") from None
     found = []
+    output = deque(maxlen=20)
+
     def read():
         for line in proc.stdout:
-            match = re.search(r"https://(?!api\.)[a-z0-9-]+\.trycloudflare\.com", line.lower())
+            output.append(line.rstrip())
+            match = re.search(r"https://[a-z0-9-]+(?:\.[a-z0-9-]+)*\.ts\.net", line.lower())
             if match and not found:
                 found.append(match.group(0))
+
     threading.Thread(target=read, daemon=True).start()
-    deadline = time.monotonic() + 40
+    deadline = time.monotonic() + 45
     try:
         while not stop.is_set() and time.monotonic() < deadline:
             if found:
@@ -278,7 +305,11 @@ def open_guest_tunnel(local_url, port, stop):
             if proc.poll() is not None:
                 break
             stop.wait(0.2)
-        raise RuntimeError("Cloudflare did not create a guest tunnel.")
+        detail = "\n".join(output).strip()
+        reason = "Tailscale Funnel did not start."
+        if detail:
+            reason += "\n" + detail
+        raise RuntimeError(reason)
     except BaseException:
         if proc.poll() is None:
             proc.terminate()
@@ -287,7 +318,6 @@ def open_guest_tunnel(local_url, port, stop):
             except subprocess.TimeoutExpired:
                 proc.kill()
         raise
-
 
 def display_verified_link(link, public, token, stop, proc):
     """Probe the real public endpoint with the browser's origin and key."""
