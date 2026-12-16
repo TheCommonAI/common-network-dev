@@ -383,6 +383,32 @@ class TextTests(unittest.TestCase):
             parse_request({"messages": [{"role": "user", "content": [{"type": "image_url"}]}]})
 
 
+class WorkerFailureTests(unittest.TestCase):
+    def test_factory_failure_reaches_reader(self):
+        def fail():
+            raise RuntimeError("model setup failed")
+        with ThreadPoolExecutor(max_workers=1) as worker:
+            stream = _WorkerStream(worker, fail, ())
+            stream._future.result(timeout=1)
+            with self.assertRaisesRegex(RuntimeError, "model setup failed"):
+                next(stream)
+            with self.assertRaises(StopIteration):
+                next(stream)
+
+    def test_close_failure_reaches_reader_and_terminates(self):
+        class BrokenClose(FakeStream):
+            def close(self):
+                raise RuntimeError("cache cleanup failed")
+        with ThreadPoolExecutor(max_workers=1) as worker:
+            stream = _WorkerStream(worker, lambda: BrokenClose([1, 2]), ())
+            stream._future.result(timeout=1)
+            self.assertEqual([next(stream), next(stream)], [1, 2])
+            with self.assertRaisesRegex(RuntimeError, "cache cleanup failed"):
+                next(stream)
+            with self.assertRaises(StopIteration):
+                next(stream)
+
+
 class WorkerStreamTests(unittest.TestCase):
     def setUp(self):
         self.worker = ThreadPoolExecutor(max_workers=1)
