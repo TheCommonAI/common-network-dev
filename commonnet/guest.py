@@ -15,6 +15,7 @@ import shutil
 import urllib.parse
 import http.client
 import json
+import queue
 import threading
 import time
 from collections import OrderedDict, deque
@@ -165,27 +166,64 @@ class Handler(BaseHTTPRequestHandler):
         started = False
         try:
             payload = json.dumps({"messages": clean, "stream": True, "max_tokens": MAX_TOKENS, "temperature": 0, "artifacts": False, "web_search": False})
-            conn, response = self.upstream("POST", "/v1/chat/completions", payload, timeout=90)
+            conn, response = self.upstream("POST", "/v1/chat/completions", payload, timeout=1800)
             if response.status != 200:
                 return self.json_response(503, {"error": "The model is not available or the network has incomplete layer coverage."})
             if not response.getheader("Content-Type", "").lower().startswith("text/event-stream"):
                 return self.json_response(502, {"error": "Unexpected model response."})
             self.headers_for(200, "text/event-stream")
             started = True
-            deadline = time.monotonic() + 240
+            # Read the model stream separately so slow inference can send heartbeats
+            # to public HTTPS relays while a layer is computing.
+            lines = queue.Queue()
+            def read_model_stream():
+                try:
+                    while True:
+                        line = response.readline(65536)
+                        if not line:
+                            break
+                        lines.put(line)
+                        if line.strip() == b"data: [DONE]":
+                            break
+                except BaseException as error:
+                    lines.put(error)
+                finally:
+                    lines.put(None)
+            threading.Thread(target=read_model_stream, daemon=True).start()
+            deadline = time.monotonic() + 1800
+            completed = False
             while time.monotonic() < deadline:
-                line = response.readline(65536)
-                if not line or len(line) >= 65536:
+                try:
+                    line = lines.get(timeout=10)
+                except queue.Empty:
+                    self.wfile.write(b": keep-alive\n\n")
+                    self.wfile.flush()
+                    continue
+                if line is None:
                     break
+                if isinstance(line, BaseException):
+                    raise line
+                if len(line) >= 65536:
+                    raise ValueError("model stream line exceeded the size limit")
                 self.wfile.write(line)
                 self.wfile.flush()
                 if line.strip() == b"data: [DONE]":
                     self.wfile.write(b"\n")
                     self.wfile.flush()
+                    completed = True
                     break
-        except (OSError, http.client.HTTPException):
+            if not completed and time.monotonic() >= deadline:
+                self.wfile.write(b'data: {"error":{"message":"The model response exceeded the 30 minute guest limit."}}\n\n')
+                self.wfile.flush()
+        except (OSError, http.client.HTTPException, ValueError) as error:
             if not started:
                 try: self.json_response(503, {"error": "Cannot reach the Common-dev model. Try again later."})
+                except OSError: pass
+            else:
+                try:
+                    detail = "The model stream was interrupted. Please retry."
+                    self.wfile.write(("data: " + json.dumps({"error": {"message": detail}}) + "\n\n").encode())
+                    self.wfile.flush()
                 except OSError: pass
         finally:
             if conn: conn.close()
