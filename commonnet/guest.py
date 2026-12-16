@@ -16,6 +16,7 @@ import urllib.parse
 import http.client
 import json
 import queue
+import socket
 import threading
 import time
 from collections import OrderedDict, deque
@@ -28,6 +29,10 @@ MAX_BODY = 48 * 1024
 MAX_HISTORY = 20
 MAX_CHARS = 12000
 MAX_TOKENS = 512
+HEARTBEAT_SECONDS = 10
+MODEL_IDLE_SECONDS = 180
+MODEL_TOTAL_SECONDS = 1800
+MAX_EVENT_BYTES = 65536
 
 class Gateway(ThreadingHTTPServer):
     daemon_threads = True
@@ -86,6 +91,9 @@ class Handler(BaseHTTPRequestHandler):
         conn = http.client.HTTPConnection("127.0.0.1", self.server.api_port, timeout=timeout)
         try:
             conn.request(method, path, body=payload, headers={"Content-Type": "application/json"})
+            # HTTPConnection detaches the socket for a Connection: close response.
+            # Retain it so a disconnected guest can interrupt an upstream reader.
+            conn.guest_socket = conn.sock
             return conn, conn.getresponse()
         except BaseException:
             conn.close()
@@ -162,72 +170,98 @@ class Handler(BaseHTTPRequestHandler):
             return self.json_response(429, {"error": "Too many requests. Try again in a minute."})
         if not self.server.slots.acquire(blocking=False):
             return self.json_response(429, {"error": "The network is busy. Try again shortly."})
-        conn = None
+        conn = response = None
         started = False
         try:
             payload = json.dumps({"messages": clean, "stream": True, "max_tokens": MAX_TOKENS, "temperature": 0, "artifacts": False, "web_search": False})
-            conn, response = self.upstream("POST", "/v1/chat/completions", payload, timeout=1800)
+            conn, response = self.upstream("POST", "/v1/chat/completions", payload, timeout=MODEL_IDLE_SECONDS)
             if response.status != 200:
                 return self.json_response(503, {"error": "The model is not available or the network has incomplete layer coverage."})
             if not response.getheader("Content-Type", "").lower().startswith("text/event-stream"):
                 return self.json_response(502, {"error": "Unexpected model response."})
             self.headers_for(200, "text/event-stream")
             started = True
-            # Read the model stream separately so slow inference can send heartbeats
-            # to public HTTPS relays while a layer is computing.
-            lines = queue.Queue()
-            def read_model_stream():
-                try:
-                    while True:
-                        line = response.readline(65536)
-                        if not line:
-                            break
-                        lines.put(line)
-                        if line.strip() == b"data: [DONE]":
-                            break
-                except BaseException as error:
-                    lines.put(error)
-                finally:
-                    lines.put(None)
-            threading.Thread(target=read_model_stream, daemon=True).start()
-            deadline = time.monotonic() + 1800
-            completed = False
-            while time.monotonic() < deadline:
-                try:
-                    line = lines.get(timeout=10)
-                except queue.Empty:
-                    self.wfile.write(b": keep-alive\n\n")
-                    self.wfile.flush()
-                    continue
-                if line is None:
-                    break
-                if isinstance(line, BaseException):
-                    raise line
-                if len(line) >= 65536:
-                    raise ValueError("model stream line exceeded the size limit")
-                self.wfile.write(line)
-                self.wfile.flush()
-                if line.strip() == b"data: [DONE]":
-                    self.wfile.write(b"\n")
-                    self.wfile.flush()
-                    completed = True
-                    break
-            if not completed and time.monotonic() >= deadline:
-                self.wfile.write(b'data: {"error":{"message":"The model response exceeded the 30 minute guest limit."}}\n\n')
-                self.wfile.flush()
+            self.relay_stream(response)
         except (OSError, http.client.HTTPException, ValueError) as error:
             if not started:
                 try: self.json_response(503, {"error": "Cannot reach the Common-dev model. Try again later."})
                 except OSError: pass
             else:
                 try:
-                    detail = "The model stream was interrupted. Please retry."
+                    detail = ("The model stopped sending data for 3 minutes. Check peer connectivity and retry."
+                              if isinstance(error, TimeoutError) else
+                              "The model stream was interrupted. Please retry.")
                     self.wfile.write(("data: " + json.dumps({"error": {"message": detail}}) + "\n\n").encode())
                     self.wfile.flush()
                 except OSError: pass
         finally:
-            if conn: conn.close()
+            if conn:
+                sock = getattr(conn, "guest_socket", None)
+                if sock is not None:
+                    try:
+                        sock.shutdown(socket.SHUT_RDWR)
+                    except OSError:
+                        pass
+                conn.close()
+            if response is not None and not started:
+                response.close()
             self.server.slots.release()
+
+    def relay_stream(self, response):
+        """Forward complete SSE events, never insert a heartbeat inside an event."""
+        events = queue.Queue()
+        def read_model_stream():
+            try:
+                event = bytearray()
+                while True:
+                    line = response.readline(MAX_EVENT_BYTES)
+                    if not line:
+                        break
+                    if len(event) + len(line) >= MAX_EVENT_BYTES:
+                        raise ValueError("model stream event exceeded the size limit")
+                    event.extend(line)
+                    if line in (b"\n", b"\r\n"):
+                        frame = bytes(event)
+                        events.put(frame)
+                        event.clear()
+                        if any(l.strip() == b"data: [DONE]" for l in frame.splitlines()):
+                            return
+                if event:
+                    raise ValueError("incomplete SSE event")
+            except Exception as error:
+                events.put(error)
+            finally:
+                try:
+                    response.close()
+                finally:
+                    events.put(None)
+        threading.Thread(target=read_model_stream, daemon=True).start()
+        deadline = time.monotonic() + MODEL_TOTAL_SECONDS
+        last_data = time.monotonic()
+        while True:
+            now = time.monotonic()
+            if now >= deadline:
+                raise ValueError("guest response exceeded total limit")
+            if now - last_data >= MODEL_IDLE_SECONDS:
+                raise TimeoutError("model stream made no progress")
+            try:
+                event = events.get(timeout=min(HEARTBEAT_SECONDS, deadline - now,
+                                               MODEL_IDLE_SECONDS - (now - last_data)))
+            except queue.Empty:
+                self.wfile.write(b": keep-alive\n\n")
+                self.wfile.flush()
+                continue
+            if event is None:
+                raise ValueError("model stream ended without [DONE]")
+            if isinstance(event, Exception):
+                raise event
+            if any(l.startswith(b"data:") for l in event.splitlines()):
+                last_data = time.monotonic()
+            self.wfile.write(event)
+            self.wfile.flush()
+            if any(l.strip() == b"data: [DONE]" for l in event.splitlines()):
+                return
+
 
 def serve_guest(api_port, stop, directory, log, opener, *, on_link=None):
     """Opt-in separate restricted ingress. Never expose the raw local chat API."""
