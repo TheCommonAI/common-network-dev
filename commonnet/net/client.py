@@ -175,19 +175,25 @@ def _set_nodelay(sock) -> None:
             raise
 
 
+def public_chain_address(host: str, port: int) -> str:
+    """Resolve a chain destination to a public unicast address, rejecting mixed answers."""
+    import ipaddress
+    address = dns.resolve(host, port)
+    addresses = socket.getaddrinfo(address, port, type=socket.SOCK_STREAM)
+    choices = [a[4][0] for a in addresses if ipaddress.ip_address(a[4][0]).is_global
+               and not ipaddress.ip_address(a[4][0]).is_multicast]
+    if len(choices) != len(addresses) or not choices:
+        raise OSError("chain destination is not a public address")
+    return choices[0]
+
+
 def _connect_resolved(conn, tls: bool) -> None:
     """Connect to the resolved address, keeping the hostname for the Host header and SNI."""
-    address = dns.resolve(conn.host, conn.port)
     if getattr(conn, "public_only", False):
-        # Resolve to a numeric address once, then connect to that exact address. Validating
-        # a hostname and resolving it again would leave a DNS-rebinding window.
-        import ipaddress
-        addresses = socket.getaddrinfo(address, conn.port, type=socket.SOCK_STREAM)
-        choices = [a[4][0] for a in addresses if ipaddress.ip_address(a[4][0]).is_global
-                   and not ipaddress.ip_address(a[4][0]).is_multicast]
-        if len(choices) != len(addresses) or not choices:
-            raise OSError("chain destination is not a public address")
-        address = choices[0]
+        # Connect to the exact checked address, never resolve it again after validation.
+        address = public_chain_address(conn.host, conn.port)
+    else:
+        address = dns.resolve(conn.host, conn.port)
     sock = socket.create_connection((address, conn.port), conn.timeout, conn.source_address)
     # After TLS wrap: wrap_socket can replace the Python socket object, so Nagle must
     # be turned off on the socket the HTTP client actually writes (tunnels and direct TLS).
