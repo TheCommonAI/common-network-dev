@@ -3,7 +3,7 @@ const el = id => document.getElementById(id);
 let history = [], active = null, available = false;
 const params = new URLSearchParams(location.hash.slice(1));
 const host = params.get("host"), key = params.get("key");
-const guest = typeof host === "string" && /^[a-z0-9-]+\.trycloudflare\.com$/.test(host) &&
+const guest = typeof host === "string" && (/^[a-z0-9-]+\.trycloudflare\.com$/.test(host) || /^[a-z0-9-]+(?:\.[a-z0-9-]+)*\.ts\.net$/.test(host)) &&
   typeof key === "string" && /^[A-Za-z0-9_-]{43}$/.test(key);
 const malformed = !!location.hash && !guest;
 function networkFetch(path, options = {}) {
