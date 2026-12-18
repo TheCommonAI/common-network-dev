@@ -720,6 +720,9 @@ def make_handler(backend, *, max_context: int = DEFAULT_MAX_CONTEXT, metrics=Non
                 and template_kwargs.get("enable_thinking") is False
                 and not {"tools", "chat_template"}.intersection(template_kwargs)
             )
+            explicit_search = (req["web_search"] and bool(messages) and
+                               any(phrase in messages[-1]["content"].lower()
+                                   for phrase in ("search the web", "search online", "look this up")))
 
             def generate(prompt_ids):
                 return cleanup.enter_context(closing(backend.stream(
@@ -730,6 +733,15 @@ def make_handler(backend, *, max_context: int = DEFAULT_MAX_CONTEXT, metrics=Non
                 if req["artifacts"]:
                     messages = artifact_mod.with_instructions(messages)
                     req = {**req, "messages": messages}
+                if explicit_search and os.environ.get("COMMONNET_WEB_SEARCH", "1").strip().lower() not in ("0", "false", "off", "no"):
+                    try:
+                        results = web_search.search(messages[-1]["content"])
+                        error = None if results else "No web search results were returned."
+                    except (OSError, HTTPException):
+                        results, error = [], "The web search provider was unavailable."
+                    messages = [*messages, web_search.result_message(results, error)]
+                    messages = web_search.with_instructions(messages, web_search.ANSWER_INSTRUCTIONS)
+                    allow_search = False
                 if allow_search:
                     prompt_ids = self._encode(web_search.with_instructions(messages, web_search.SEARCH_INSTRUCTIONS),
                                               {**template_kwargs, "tools": [web_search.TOOL], "tool_call_format": "xml"})
