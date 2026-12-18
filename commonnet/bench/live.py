@@ -176,10 +176,12 @@ def generate_once(net, client, ids, new_tokens: int, *, drafter=None, draft_k: i
         hop, replica = owners[row["owner"]]
         phase = "first_output" if not marks or i < marks[0] else "decode" if i < marks[-1] else "cleanup"
         operation = row["path"].split("?", 1)[0]
-        key = (phase, hop, replica, operation, row["transport"], row["status"])
+        wire_format = row.get("wire_format", "json")
+        key = (phase, hop, replica, operation, row["transport"], row["status"], wire_format)
         totals = rpc.setdefault(key, {"phase": phase, "hop": hop, "replica_index": replica,
                                       "operation": operation, "transport": row["transport"],
-                                      "status": row["status"], "calls": 0, "total_ms": 0.0})
+                                      "status": row["status"], "wire_format": wire_format,
+                                      "calls": 0, "total_ms": 0.0})
         totals["calls"] += 1
         totals["total_ms"] += row["total_ms"]
     out = {"tokens": tokens, "wall_s": wall_s, "mode": stats.mode or "plain", "stats": stats,

@@ -40,11 +40,15 @@ def _layout(shape, dtype):
     return shape, dtype, rows, width, groups, sizes
 
 
-def _b64(raw):
-    return base64.b64encode(raw).decode("ascii")
+def _payload(raw, binary):
+    return raw if binary else base64.b64encode(raw).decode("ascii")
 
 
 def _unb64(value, size, field):
+    if isinstance(value, bytes):
+        if len(value) != size:
+            raise protocol.ProtocolError(f"activation {field} has the wrong decoded size")
+        return value
     if not isinstance(value, str) or len(value) != 4 * ((size + 2) // 3):
         raise protocol.ProtocolError(f"activation {field} has the wrong encoded size")
     try:
@@ -56,7 +60,7 @@ def _unb64(value, size, field):
     return raw
 
 
-def encode_int8_group(tensor: protocol.Tensor) -> dict:
+def encode_int8_group(tensor: protocol.Tensor, *, binary: bool = False) -> dict:
     """Encode a float tensor with one symmetric scale per 64-wide group/position."""
     if not isinstance(tensor, protocol.Tensor):
         raise TypeError("encode_int8_group takes a protocol.Tensor")
@@ -77,7 +81,7 @@ def encode_int8_group(tensor: protocol.Tensor) -> dict:
         scales[:, g] = scale
         codes[:, a:a + GROUP_SIZE] = np.clip(np.rint(part / scale[:, None]), -127, 127).astype(np.int8)
     return {"codec": CODEC, "shape": list(shape), "dtype": dtype, "group_size": GROUP_SIZE,
-            "data": _b64(codes.tobytes()), "scales": _b64(scales.tobytes())}
+            "data": _payload(codes.tobytes(), binary), "scales": _payload(scales.tobytes(), binary)}
 
 
 def decode_int8_group(obj) -> protocol.Tensor:
@@ -128,7 +132,7 @@ def _layout4(shape, dtype):
     return shape, dtype, rows, width, groups, padded, sizes
 
 
-def encode_int4_group(tensor: protocol.Tensor) -> dict:
+def encode_int4_group(tensor: protocol.Tensor, *, binary: bool = False) -> dict:
     """Symmetric int4 (-7..7), one float16 scale per 32 values of each position, two codes per byte."""
     if not isinstance(tensor, protocol.Tensor):
         raise TypeError("encode_int4_group takes a protocol.Tensor")
@@ -144,7 +148,7 @@ def encode_int4_group(tensor: protocol.Tensor) -> dict:
     nib = (codes & 0x0F).astype(np.uint8)
     packed = nib[:, 0::2] | (nib[:, 1::2] << 4)
     return {"codec": CODEC4, "shape": list(shape), "dtype": dtype, "group_size": GROUP_SIZE4,
-            "data": _b64(packed.tobytes()), "scales": _b64(scale16.tobytes())}
+            "data": _payload(packed.tobytes(), binary), "scales": _payload(scale16.tobytes(), binary)}
 
 
 def decode_int4_group(obj) -> protocol.Tensor:
@@ -172,13 +176,13 @@ def decode_int4_group(obj) -> protocol.Tensor:
     return protocol.Tensor(shape, dtype, np.ascontiguousarray(values).tobytes())
 
 
-def encode_activation(codec: str, tensor: protocol.Tensor):
+def encode_activation(codec: str, tensor: protocol.Tensor, *, binary: bool = False):
     """The wire form of a hidden state for `codec`: a compressed dict, or the plain tensor encoding for float."""
     if codec == CODEC4:
-        return encode_int4_group(tensor)
+        return encode_int4_group(tensor, binary=binary)
     if codec == CODEC:
-        return encode_int8_group(tensor)
-    return protocol.encode_tensor(tensor)
+        return encode_int8_group(tensor, binary=binary)
+    return protocol.encode_tensor(tensor, binary=binary)
 
 
 def decode_activation(codec: str, obj) -> protocol.Tensor:

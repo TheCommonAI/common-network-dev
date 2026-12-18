@@ -10,7 +10,8 @@ from commonnet.net.client import BlockClient, RemoteError, Unreachable
 from commonnet.net.server import BlockServer, StubBlock
 from commonnet.net.protocol import Tensor
 from commonnet.mesh import gossip, records
-from commonnet.net.chain import check_hop
+from commonnet.net.chain import check_hop, request_key
+from commonnet.net.activation_codec import encode_activation, decode_activation
 
 URL = "iroh://" + "a" * 64
 TOKEN = "test-token-long-enough"
@@ -23,6 +24,12 @@ class LocalRuntime:
     def request(self, url, method, path, body, token, timeout):
         assert url == URL
         return iroh.dispatch(self.server, dict(method=method, path=path, body=body, token=token))
+
+    def request_binary(self, url, frame, timeout):
+        assert url == URL
+        result = iroh.dispatch(self.server, iroh.decode_binary(frame), binary_size=len(frame))
+        raw = iroh.encode_binary(result)
+        return iroh.decode_binary(raw), len(raw)
 
 
 class IrohAdapterTests(unittest.TestCase):
@@ -44,9 +51,41 @@ class IrohAdapterTests(unittest.TestCase):
         hidden = Tensor((1, 1, 2), "float32", bytes(8))
         self.assertEqual(client.forward(URL, "session", hidden, 0), hidden)
         self.assertEqual(client.forward(URL, "session", hidden, 0), hidden)
+        self.assertEqual(client.timings[-1]["wire_format"], "binary")
         client.truncate(URL, "session", 1)
         client.close(URL, "session")
         self.assertEqual(client.timings[-1]["transport"], "iroh")
+
+    def test_legacy_peer_keeps_json(self):
+        client = BlockClient(token=TOKEN, retries=0)
+        client._iroh_binary[URL] = False
+        client.open(URL, "legacy")
+        hidden = Tensor((1, 1, 2), "float32", bytes(8))
+        self.assertEqual(client.forward(URL, "legacy", hidden, 0), hidden)
+        self.assertNotIn("wire_format", client.timings[-1])
+
+    def test_truncated_binary_frame(self):
+        frame = iroh.encode_binary({"body": {"hidden": {"data": b"data", "scales": b"scales"}}})
+        self.assertEqual(iroh.decode_binary(frame)["body"]["hidden"]["data"], b"data")
+        with self.assertRaises(ValueError):
+            iroh.decode_binary(frame[:-1])
+
+    def test_binary_chain_preserves_compressed_activation(self):
+        hidden = Tensor((1, 1, 4), "float32", bytes(16))
+        for codec in ("float", "int8_group_v1", "int4_group_v1"):
+            with self.subTest(codec=codec):
+                body = {"hidden": encode_activation(codec, hidden, binary=True)}
+                encoded = iroh.encode_binary({"body": body})
+                decoded = iroh.decode_binary(encoded)["body"]
+                self.assertEqual(request_key(decoded), request_key(body))
+                self.assertEqual(decode_activation(codec, decoded["hidden"]), hidden)
+
+    def test_loopback_mapping_only_accepts_ports(self):
+        with patch.dict(os.environ, {"COMMONNET_LOCAL_IROH_PEERS": '{"' + URL + '":18482}'}):
+            self.assertEqual(iroh.local_endpoints(), {URL: "http://127.0.0.1:18482"})
+        with patch.dict(os.environ, {"COMMONNET_LOCAL_IROH_PEERS": '{"' + URL + '":"http://elsewhere"}'}):
+            with self.assertRaises(ValueError):
+                iroh.local_endpoints()
 
     def test_auth_and_public_gossip(self):
         with self.assertRaises(RemoteError) as exc:
@@ -88,6 +127,9 @@ ep.server.stop()
                 client = BlockClient(token=TOKEN, retries=0)
                 self.assertEqual(client.health(url, timeout=30)[0], (0, 4))
                 client.open(url, "native-smoke")
+                hidden = Tensor((1, 1, 4096), "float32", bytes(16384))
+                self.assertEqual(client.forward(url, "native-smoke", hidden, 0), hidden)
+                self.assertEqual(client.timings[-1]["wire_format"], "binary")
                 client.close(url, "native-smoke")
         finally:
             child.communicate("\n", timeout=10)

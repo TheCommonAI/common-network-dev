@@ -20,6 +20,19 @@ The first normal join installs the pinned Iroh Python wheel into its own runtime
 The native wheels currently cover Apple silicon, Windows x64, and Linux x64/ARM64.
 No Cloudflare installation is required for Iroh.
 
+Activation transfers negotiate `iroh_binary_v1` through authenticated peer
+health. When both peers support it, requests carry raw activation bytes after
+length-delimited JSON metadata. Older Iroh peers and HTTP/WebRTC keep their
+existing JSON representation.
+
+For multiple Iroh node processes on one machine, give each local block server a
+stable loopback port with `commonnet.node --port PORT`. Set
+`COMMONNET_LOCAL_IROH_PEERS` on the coordinating process to a JSON object
+mapping each local peer's full Iroh URL to its port number. The coordinator
+uses the corresponding loopback HTTP listeners with the existing block
+credentials. The signed Iroh addresses remain available for discovery and
+forwarding by other hosts.
+
 ## Validation
 
 Run the offline adapter tests (the Iroh runtime is mocked, but the real RPC

@@ -10,13 +10,20 @@ import asyncio
 import atexit
 import concurrent.futures
 import json
+import os
 import re
+import struct
 import threading
 
 from commonnet.net import auth, protocol
+from commonnet import resources
 
 ALPN = b"commonnet/rpc/1"
 MAX_FRAME = protocol.MAX_REQUEST_BYTES + 4096
+BINARY_CAPABILITY = "iroh_binary_v1"
+BINARY_MAGIC = b"CNR1"
+FRAME_HEADER = struct.Struct("!4sI")
+MAX_METADATA = 65536
 MAX_CONNECTIONS = 64
 MAX_INBOUND = 32
 URL_RE = re.compile(r"iroh://[0-9a-f]{64}\Z")
@@ -33,7 +40,71 @@ def encode(value):
     return raw
 
 
-def dispatch(server, request):
+def local_endpoints():
+    """Operator-supplied mappings for peers bound to loopback on this host."""
+    raw = os.environ.get("COMMONNET_LOCAL_IROH_PEERS")
+    if not raw:
+        return {}
+    try:
+        peers = json.loads(raw)
+        if not isinstance(peers, dict) or any(
+                not is_url(url) or type(port) is not int or not 1 <= port <= 65535
+                for url, port in peers.items()):
+            raise ValueError
+    except ValueError:
+        raise ValueError("COMMONNET_LOCAL_IROH_PEERS must map Iroh URLs to loopback port numbers") from None
+    return {url: f"http://127.0.0.1:{port}" for url, port in peers.items()}
+
+
+def encode_binary(message):
+    """Length-delimited JSON metadata followed by raw tensor data and scales."""
+    metadata = dict(message)
+    body = dict(metadata["body"])
+    metadata["body"] = body
+    hidden = "hidden" in body
+    if hidden:
+        body["hidden"] = tensor = dict(body["hidden"])
+    else:
+        tensor = body
+    blobs = []
+    for key in ("data", "scales"):
+        if isinstance(tensor.get(key), bytes):
+            blobs.append(tensor[key])
+            tensor[key] = len(blobs[-1])
+    header = encode(metadata)
+    if len(header) > MAX_METADATA or FRAME_HEADER.size + len(header) + sum(map(len, blobs)) > MAX_FRAME:
+        raise ValueError("Iroh binary RPC exceeds the frame limit")
+    return b"".join((FRAME_HEADER.pack(BINARY_MAGIC, len(header)), header, *blobs))
+
+
+def decode_binary(frame):
+    if len(frame) < FRAME_HEADER.size or len(frame) > MAX_FRAME:
+        raise ValueError("invalid Iroh binary frame size")
+    magic, size = FRAME_HEADER.unpack_from(frame)
+    offset = FRAME_HEADER.size + size
+    if magic != BINARY_MAGIC or not 0 < size <= MAX_METADATA or offset > len(frame):
+        raise ValueError("invalid Iroh binary metadata size")
+    message = json.loads(frame[FRAME_HEADER.size:offset])
+    if not isinstance(message, dict) or not isinstance(message.get("body"), dict):
+        raise ValueError("invalid Iroh binary envelope")
+    body = message["body"]
+    tensor = body.get("hidden", body)
+    if not isinstance(tensor, dict):
+        raise ValueError("invalid Iroh binary tensor")
+    for key in ("data", "scales"):
+        size = tensor.get(key)
+        if key not in tensor:
+            continue
+        if type(size) is not int or not 0 <= size <= len(frame) - offset:
+            raise ValueError("invalid Iroh binary tensor size")
+        tensor[key] = frame[offset:offset + size]
+        offset += size
+    if offset != len(frame):
+        raise ValueError("unexpected trailing Iroh binary data")
+    return message
+
+
+def dispatch(server, request, *, binary_size=None):
     """Same authorization and public discovery endpoints as the HTTP server."""
     def error(status, message):
         return {"status": status, "body": {"error": message}, "server_ms": None}
@@ -46,7 +117,10 @@ def dispatch(server, request):
     if server is None:
         return error(503, "peer is loading")
     body = request.get("body")
-    if len(encode(body)) > server.max_request_bytes:
+    if binary_size is not None and (method != "POST" or path not in ("/forward", "/chain")):
+        return error(400, "binary frames require a forward or chain request")
+    size = binary_size if binary_size is not None else len(encode(body))
+    if size > server.max_request_bytes:
         return error(413, "request exceeds the size limit")
     handler = server.extra_handlers.get((method, path.partition("?")[0]))
     if handler is not None and path != "/rtc/offer":
@@ -56,7 +130,13 @@ def dispatch(server, request):
     if server.token is not None and (not isinstance(token, str) or
             not auth.token_matches(server.token, "Bearer " + token)):
         return error(401, "missing or wrong bearer token")
-    return server.rpc(method, path, body)
+    if binary_size is not None:
+        resources.bandwidth.consume(binary_size)
+        return server._rpc(method, path, body, binary_size=binary_size)
+    reply = server.rpc(method, path, body)
+    if path == "/health?caps=1" and reply["status"] == 200:
+        reply["body"].setdefault("caps", []).append(BINARY_CAPABILITY)
+    return reply
 
 
 class Runtime:
@@ -144,16 +224,21 @@ class Runtime:
     async def _serve(self, stream):
         try:
             raw = await asyncio.wait_for(stream.recv().read_to_end(MAX_FRAME), 15)
-            request = json.loads(raw)
-            reply = await asyncio.to_thread(dispatch, self.server, request)
-            await asyncio.wait_for(stream.send().write_all(encode(reply)), 60)
+            binary = raw.startswith(BINARY_MAGIC)
+            request = decode_binary(raw) if binary else json.loads(raw)
+            reply = await asyncio.to_thread(dispatch, self.server, request,
+                                            binary_size=len(raw) if binary else None)
+            frame = encode_binary(reply) if binary else encode(reply)
+            if binary and resources.bandwidth.rate:
+                await asyncio.to_thread(resources.bandwidth.consume, len(frame))
+            await asyncio.wait_for(stream.send().write_all(frame), 60)
             await stream.send().finish()
         except Exception:
             pass
         finally:
             self.inbound.release()
 
-    async def _request(self, url, request):
+    async def _request(self, url, frame, *, binary):
         async with self.dial_lock:
             conn = self.connections.get(url)
             if conn is None:
@@ -164,13 +249,14 @@ class Runtime:
                 self.connections[url] = conn
         try:
             stream = await conn.open_bi()
-            await stream.send().write_all(encode(request))
+            await stream.send().write_all(frame)
             await stream.send().finish()
-            reply = json.loads(await stream.recv().read_to_end(MAX_FRAME))
+            raw = await stream.recv().read_to_end(MAX_FRAME)
+            reply = decode_binary(raw) if binary and raw.startswith(BINARY_MAGIC) else json.loads(raw)
             if (not isinstance(reply, dict) or type(reply.get("status")) is not int or
                     not 100 <= reply["status"] <= 599 or not isinstance(reply.get("body"), dict)):
                 raise ValueError("invalid Iroh response")
-            return reply
+            return (reply, len(raw)) if binary else reply
         except BaseException:
             if self.connections.get(url) is conn:
                 self.connections.pop(url, None)
@@ -180,10 +266,18 @@ class Runtime:
         if not is_url(url):
             raise ValueError("invalid Iroh endpoint URL")
         try:
-            return self.submit(self._request(url, {"method": method, "path": path,
-                                                  "body": body, "token": token}), timeout)
+            frame = encode({"method": method, "path": path, "body": body, "token": token})
+            return self.submit(self._request(url, frame, binary=False), timeout)
         except Exception as exc:
             raise OSError(f"Iroh request failed ({type(exc).__name__})") from exc
+
+    def request_binary(self, url, frame, timeout):
+        if not is_url(url):
+            raise ValueError("invalid Iroh endpoint URL")
+        try:
+            return self.submit(self._request(url, frame, binary=True), timeout)
+        except Exception as exc:
+            raise OSError(f"Iroh binary request failed ({type(exc).__name__})") from exc
 
     async def _close(self):
         self.accept_task.cancel()

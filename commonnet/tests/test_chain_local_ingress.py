@@ -19,7 +19,7 @@ class LocalChainIngress(unittest.TestCase):
         def client_factory(**kw):
             name = next(n for n, token in token_names.items() if token == kw["token"])
             ep = next(e for e in endpoints if e.name == name)
-            client = SimpleNamespace(token=kw["token"], _pin=kw.get("pin"))
+            client = SimpleNamespace(token=kw["token"], _pin=kw.get("pin"), timings=[])
             def health(url):
                 health_calls.append((name, url))
                 return ((ep.start, ep.end), "test", ("chain_v1", "activation_int8_group_v1",

@@ -269,6 +269,7 @@ class BlockClient:
         self._ssl_context = ssl_context
         self._public_only = public_only
         self._pinned: dict[str, object] = {}
+        self._iroh_binary: dict[str, bool] = {}
         self._idle: dict[tuple, http.client.HTTPConnection] = {}
         self._lock = threading.Lock()
         self.timings: collections.deque = collections.deque(maxlen=4096)
@@ -283,22 +284,45 @@ class BlockClient:
 
     def health(self, endpoint: str, timeout: float = CONTROL_TIMEOUT_SECONDS) -> tuple:
         """Returns (layers, device)."""
+        if endpoint.startswith("iroh://") and endpoint not in self._iroh_binary:
+            layers, device, _ = self.health_info(endpoint, timeout)
+            return layers, device
         return protocol.decode_health(self._call("GET", endpoint, "/health", None, timeout))
 
     def health_caps(self, endpoint: str, timeout: float = CONTROL_TIMEOUT_SECONDS) -> tuple:
         """The capability names the server advertises (empty from an old server, which ignores the query)."""
-        return protocol.decode_health_caps(self._call("GET", endpoint, "/health?caps=1", None, timeout))
+        return self.health_info(endpoint, timeout)[2]
 
     def health_info(self, endpoint: str, timeout: float = CONTROL_TIMEOUT_SECONDS) -> tuple:
         """Validated (layers, device, capabilities) from one authenticated health request."""
         reply = self._call("GET", endpoint, "/health?caps=1", None, timeout)
         layers, device = protocol.decode_health(reply)
-        return layers, device, protocol.decode_health_caps(reply)
+        caps = protocol.decode_health_caps(reply)
+        if endpoint.startswith("iroh://"):
+            from commonnet.net.iroh_transport import BINARY_CAPABILITY
+            self._iroh_binary[endpoint] = BINARY_CAPABILITY in caps
+        return layers, device, caps
+
+    def supports_binary(self, endpoint: str) -> bool:
+        if not endpoint.startswith("iroh://"):
+            return False
+        if endpoint not in self._iroh_binary:
+            self.health_info(endpoint)
+        return self._iroh_binary.get(endpoint, False)
 
     def chain(self, endpoint: str, body: dict, timeout: float = FORWARD_TIMEOUT_SECONDS) -> dict:
         """One route traversal; only token IDs and small verification metadata return."""
         from commonnet.net.chain import check_reply
-        return check_reply(self._call("POST", endpoint, "/chain", body, timeout))
+        hidden = body.get("hidden")
+        call = self._call
+        if isinstance(hidden, Tensor):
+            from commonnet.net.activation_codec import encode_activation
+            binary = self.supports_binary(endpoint)
+            body = dict(body, hidden=encode_activation(body.get("activation_codec", "float"),
+                                                       hidden, binary=binary))
+            if binary:
+                call = self._binary_call
+        return check_reply(call("POST", endpoint, "/chain", body, timeout))
 
     def open(self, endpoint: str, session_id: str, timeout: float = CONTROL_TIMEOUT_SECONDS) -> None:
         body = protocol.encode_session_request(session_id)
@@ -325,18 +349,20 @@ class BlockClient:
                 timeout: float = FORWARD_TIMEOUT_SECONDS, truncate_to: int | None = None, *,
                 ids=None, output: str | None = None, which: str | None = None, sampling=None):
         """Returns a Tensor, or with output="ids" a list of token ids. hidden=None sends `ids` instead."""
+        binary = self.supports_binary(endpoint)
+        call = self._binary_call if binary else self._call
         if ids is not None or output is not None:
             body = protocol.encode_forward_request_ex(session_id, hidden, start_pos, truncate_to, ids=ids,
-                                                      output=output, which=which, sampling=sampling)
-            reply = self._call("POST", endpoint, "/forward", body, timeout)
+                                                      output=output, which=which, sampling=sampling, binary=binary)
+            reply = call("POST", endpoint, "/forward", body, timeout)
             if output is not None:
                 return protocol.decode_ids_reply(reply)
             out = protocol.decode_forward_reply(reply)
             return out
         if not isinstance(hidden, Tensor):
             raise TypeError("forward takes a protocol.Tensor")
-        body = protocol.encode_forward_request(session_id, hidden, start_pos, truncate_to)
-        out = protocol.decode_forward_reply(self._call("POST", endpoint, "/forward", body, timeout))
+        body = protocol.encode_forward_request(session_id, hidden, start_pos, truncate_to, binary=binary)
+        out = protocol.decode_forward_reply(call("POST", endpoint, "/forward", body, timeout))
         if out.shape != hidden.shape or out.dtype != hidden.dtype:
             raise ProtocolError(
                 f"forward reply is shape {list(out.shape)} {out.dtype}; "
@@ -640,6 +666,39 @@ class BlockClient:
                 if status not in RETRY_STATUSES:
                     raise RemoteError(status, str(reply.get("error", "direct request failed")))
         return self._http_call(method, endpoint, path, body, timeout)
+
+    def _binary_call(self, method: str, endpoint: str, path: str, body: dict, timeout: float) -> dict:
+        from commonnet.net.iroh_transport import encode_binary, runtime
+
+        frame = encode_binary({"method": method, "path": path, "body": body, "token": self.token})
+        if len(frame) > self.max_request_bytes:
+            raise ValueError("binary request exceeds the size limit; send the prefill in smaller pieces")
+        reason = ""
+        attempts = self.retries + 1
+        for attempt in range(attempts):
+            started = time.perf_counter()
+            try:
+                resources.bandwidth.consume(len(frame))
+                reply, size = runtime().request_binary(endpoint, frame, timeout)
+                resources.bandwidth.consume(size)
+                if size > self.max_request_bytes:
+                    raise OSError("Iroh binary response exceeds the size limit")
+            except OSError as exc:
+                reason = _reason(exc)
+            else:
+                status = reply["status"]
+                self.timings.append({"path": path, "status": status, "reused": True,
+                                     "total_ms": (time.perf_counter() - started) * 1000,
+                                     "server_ms": reply.get("server_ms"), "bytes_out": len(frame),
+                                     "bytes_in": size, "transport": "iroh", "wire_format": "binary"})
+                if status < 400:
+                    return reply["body"]
+                reason = str(reply["body"].get("error", "Iroh binary request failed"))
+                if status not in RETRY_STATUSES:
+                    raise RemoteError(status, reason)
+            if attempt + 1 < attempts:
+                self._sleep(min(self.backoff * (2 ** attempt), self.max_backoff))
+        raise Unreachable(f"{method} {endpoint}{path} failed {attempts} times; last: {reason}")
 
     def _http_call(self, method: str, endpoint: str, path: str, body: dict | None, timeout: float,
                    *, retries: int | None = None) -> dict:

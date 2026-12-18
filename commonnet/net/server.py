@@ -313,7 +313,8 @@ class BlockServer:
             resources.bandwidth.consume(len(json.dumps(result["body"], separators=(",", ":")).encode()))
         return result
 
-    def _rpc(self, method: str, path: str, body=None, *, allow_offer: bool = False) -> dict:
+    def _rpc(self, method: str, path: str, body=None, *, allow_offer: bool = False,
+             binary_size: int | None = None) -> dict:
         """Shared HTTP/data-channel RPC dispatcher.
 
         An RTC channel has already been authenticated by its HTTP offer. It may
@@ -335,13 +336,13 @@ class BlockServer:
         if bare not in POST_PATHS or (bare == "/rtc/offer" and not allow_offer):
             return {"status": 404, "body": _error(f"no endpoint {bare}"), "server_ms": None}
         try:
-            size = len(json.dumps(body, separators=(",", ":")).encode("utf-8"))
+            size = binary_size if binary_size is not None else len(json.dumps(body, separators=(",", ":")).encode("utf-8"))
             if size > self.max_request_bytes:
                 return {"status": 413, "body": _error("request exceeds the size limit"), "server_ms": None}
             if bare == "/rtc/offer":
                 reply, compute_ms = self._rtc_offer(body), None
             else:
-                reply, compute_ms = self._dispatch(bare, body)
+                reply, compute_ms = self._dispatch(bare, body, binary=binary_size is not None)
         except ChainUnavailable as exc:
             return {"status": 409 if exc.lost else 502, "body": _error(str(exc)), "server_ms": None}
         except ProtocolError as exc:
@@ -362,7 +363,7 @@ class BlockServer:
             return {"status": 500, "body": _error(f"block failed: {type(exc).__name__}: {exc}"[:300]), "server_ms": None}
         return {"status": 200, "body": reply, "server_ms": compute_ms}
 
-    def _dispatch(self, path: str, obj) -> tuple:
+    def _dispatch(self, path: str, obj, *, binary: bool = False) -> tuple:
         if path == "/chain":
             from commonnet.net.chain import run
             started = time.perf_counter()
@@ -384,10 +385,10 @@ class BlockServer:
         if req.ids is None and req.output is None:
             out = (self.forward(req.session_id, req.hidden, req.start_pos) if req.truncate_to is None
                    else self.forward(req.session_id, req.hidden, req.start_pos, req.truncate_to))
-            return protocol.encode_forward_reply(out), (time.perf_counter() - started) * 1000
+            return protocol.encode_forward_reply(out, binary=binary), (time.perf_counter() - started) * 1000
         out = self.forward(req.session_id, req.hidden, req.start_pos, req.truncate_to, ids=req.ids,
                            output=req.output, which=req.which, sampling=req.sampling)
-        reply = protocol.encode_ids_reply(out) if req.output else protocol.encode_forward_reply(out)
+        reply = protocol.encode_ids_reply(out) if req.output else protocol.encode_forward_reply(out, binary=binary)
         return reply, (time.perf_counter() - started) * 1000
 
     def forward(self, session_id: str, hidden: Tensor | None, start_pos: int, truncate_to: int | None = None, *,

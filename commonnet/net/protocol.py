@@ -115,13 +115,13 @@ def _fields(obj, what: str, required: tuple, optional: tuple = ()) -> None:
         raise ProtocolError(f"{what} has unknown fields {', '.join(map(str, unknown))}")
 
 
-def encode_tensor(tensor: Tensor) -> dict:
+def encode_tensor(tensor: Tensor, *, binary: bool = False) -> dict:
     if not isinstance(tensor, Tensor):
         raise TypeError("encode_tensor takes a protocol.Tensor")
     return {
         "shape": list(tensor.shape),
         "dtype": tensor.dtype,
-        "data": base64.b64encode(tensor.data).decode("ascii"),
+        "data": tensor.data if binary else base64.b64encode(tensor.data).decode("ascii"),
     }
 
 
@@ -129,6 +129,8 @@ def decode_tensor(obj, what: str = "tensor") -> Tensor:
     _fields(obj, what, ("shape", "dtype", "data"))
     if not isinstance(obj["shape"], list):
         raise ProtocolError(f"{what} shape must be a JSON array")
+    if isinstance(obj["data"], bytes):
+        return Tensor(tuple(obj["shape"]), obj["dtype"], obj["data"])
     if not isinstance(obj["data"], str):
         raise ProtocolError(f"{what} data must be a base64 string")
     try:
@@ -181,13 +183,14 @@ def decode_truncate_request(obj) -> tuple:
     return session_id, length
 
 
-def encode_forward_request(session_id: str, hidden: Tensor, start_pos: int, truncate_to: int | None = None) -> dict:
+def encode_forward_request(session_id: str, hidden: Tensor, start_pos: int, truncate_to: int | None = None, *,
+                           binary: bool = False) -> dict:
     """truncate_to (optional): cut the session back to that many positions before running this step, so a speculative
     rollback rides on the next forward instead of costing a round trip of its own. Old servers refuse the field."""
     body = {"id": check_session_id(session_id), "start_pos": check_start_pos(start_pos)}
     if truncate_to is not None:
         body["truncate_to"] = check_start_pos(truncate_to)
-    body.update(encode_tensor(hidden))
+    body.update(encode_tensor(hidden, binary=binary))
     return body
 
 
@@ -212,7 +215,7 @@ def decode_forward_request_full(obj) -> tuple:
 MAX_IDS = 1 << 20
 OUTPUTS = ("ids",)
 WHICH = ("last", "all")
-CAPS = ("ids_in", "head_out", "chain_v1", "chain_private_v1", "chain_timing_v1", "activation_int8_group_v1", "activation_int4_group_v1", "rtc_v1", "rtc_private_v1", "recurrent_rollback_v1")
+CAPS = ("ids_in", "head_out", "chain_v1", "chain_private_v1", "chain_timing_v1", "activation_int8_group_v1", "activation_int4_group_v1", "rtc_v1", "rtc_private_v1", "recurrent_rollback_v1", "iroh_binary_v1")
 
 
 def check_ids(value) -> list:
@@ -257,7 +260,8 @@ class ForwardRequest:
 
 
 def encode_forward_request_ex(session_id: str, hidden: Tensor | None, start_pos: int, truncate_to: int | None = None, *,
-                              ids=None, output: str | None = None, which: str | None = None, sampling=None) -> dict:
+                              ids=None, output: str | None = None, which: str | None = None, sampling=None,
+                              binary: bool = False) -> dict:
     """Like encode_forward_request, but the input may be token ids (hidden=None) and the reply token ids
     (output="ids"; which="last" or "all" positions; sampling None = greedy). Old servers refuse the new fields."""
     if (hidden is None) == (ids is None):
@@ -268,7 +272,7 @@ def encode_forward_request_ex(session_id: str, hidden: Tensor | None, start_pos:
     if ids is not None:
         body["ids"] = check_ids(list(ids))
     else:
-        body.update(encode_tensor(hidden))
+        body.update(encode_tensor(hidden, binary=binary))
     if output is not None:
         if output not in OUTPUTS:
             raise ProtocolError(f"output must be one of {OUTPUTS}")
@@ -307,8 +311,8 @@ def decode_ids_reply(obj) -> list:
     return check_ids(obj["ids"])
 
 
-def encode_forward_reply(hidden: Tensor) -> dict:
-    return encode_tensor(hidden)
+def encode_forward_reply(hidden: Tensor, *, binary: bool = False) -> dict:
+    return encode_tensor(hidden, binary=binary)
 
 
 def decode_forward_reply(obj) -> Tensor:

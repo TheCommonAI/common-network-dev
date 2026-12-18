@@ -355,6 +355,8 @@ class Network:
         replicas = {f"hop{i}": [(r["url"], self._tokens(r)) for r in h.alternates] for i, h in enumerate(hops)}
         transport = HttpTransport(urls, tokens=tokens, replicas=replicas, on_exhausted=self._fresh_for,
                                   wait_s=self.wait_s if wait_s is None else wait_s, **transport_kwargs)
+        from commonnet.net.iroh_transport import local_endpoints
+        transport._local_urls.update(local_endpoints())
         if self._front_active:
             transport.local_front = self.local_front
         self._last_transport = transport

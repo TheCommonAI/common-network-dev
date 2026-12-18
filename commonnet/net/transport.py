@@ -529,8 +529,7 @@ class HttpTransport:
         if hidden is None:
             body["ids"] = list(ids)
         else:   # a local front computed layers [0, F): the first remote hop gets the hidden state, never the ids
-            from commonnet.net.activation_codec import encode_activation
-            body["hidden"] = encode_activation(state.get("codec", "float"), hidden)
+            body["hidden"] = hidden  # the block client chooses the peer's negotiated wire format
         if state.get("timing") and all("chain_timing_v1" in h["caps"] for h in hops):
             body["timing"] = True
         if sampling is not None:

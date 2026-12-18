@@ -168,7 +168,13 @@ def check_reply(obj) -> dict:
 
 
 def request_key(obj) -> bytes:
-    return hashlib.sha256(json.dumps(obj, sort_keys=True, separators=(",", ":")).encode()).digest()
+    def binary_digest(data):
+        if not isinstance(data, bytes):
+            raise TypeError("unsupported chain payload")
+        return {"sha256": hashlib.sha256(data).hexdigest()}
+
+    canonical = json.dumps(obj, sort_keys=True, separators=(",", ":"), default=binary_digest)
+    return hashlib.sha256(canonical.encode()).digest()
 
 
 def downstream_failure(error, hop, route) -> ChainUnavailable:
@@ -224,10 +230,8 @@ def run(server, obj) -> dict:
                 reply = {"ids": drafts[:accepted] + [nxt], "accepted": accepted, "next": nxt}
         else:
             hop = req["route"][0]
-            from commonnet.net.activation_codec import encode_activation
-            payload = encode_activation(req["activation_codec"], out)
             onward = {"id": req["id"], "start_pos": req["start_pos"], "layers": hop["layers"],
-                      "route": req["route"][1:], "which": req["which"], "hidden": payload}
+                      "route": req["route"][1:], "which": req["which"], "hidden": out}
             if req["activation_codec"] != "float":
                 onward["activation_codec"] = req["activation_codec"]
             if req["timing"]:
