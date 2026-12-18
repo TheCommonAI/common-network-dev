@@ -1483,8 +1483,8 @@ def _proxy_flags(args: argparse.Namespace, *, service: bool = False) -> list[str
 def _direct_flags(args: argparse.Namespace) -> list[str]:
     """The --direct options as `commonnet.node` flags, in `--name=value` form. Empty unless --direct was given."""
     if not getattr(args, "direct", False):
-        # Plain `common-dev join`: try a direct connection, fall back to the tunnel. --no-direct keeps the tunnel only.
-        flags = ["--no-rtc"] if getattr(args, "no_direct", False) else ["--auto-direct"]
+        # Plain `common-dev join`: Iroh handles direct connections and relays. --no-direct keeps the legacy tunnel.
+        flags = ["--no-rtc"] if (getattr(args, "no_direct", False) or getattr(args, "advertise", None)) else ["--iroh"]
         flags += [f"--bootstrap={b}" for b in (getattr(args, "bootstrap", None) or [])]
         if getattr(args, "dht_port", None) is not None:
             flags.append(f"--dht-port={args.dht_port}")
@@ -2084,7 +2084,7 @@ def main() -> None:
     parser.add_argument("--api", nargs="?", const=11441, default=None, type=int, metavar="PORT", help="With --network: also serve an OpenAI-compatible chat API on 127.0.0.1:PORT (default 11441) from the same process, so a desktop app or any OpenAI-style client can chat with the network. The client part of the model (about 1 GB for Qwen3-8B) loads in the background")
     parser.add_argument("--no-direct", action="store_true", help="With the layer network: tunnel only, never try a direct connection (peers are still found through the gateway directory)")
     parser.add_argument("--auto-direct", action="store_true", help=argparse.SUPPRESS)  # old installed services
-    parser.add_argument("--direct", action="store_true", help="With the layer network (experimental): force serving over TLS on a public address, found through a DHT. A plain join already tries a direct WebRTC path and falls back to a tunnel; --no-direct skips that. See docs/layer-network.md")
+    parser.add_argument("--direct", action="store_true", help="With the layer network (experimental): force serving over TLS on a public address, found through a DHT. A plain join uses Iroh; --no-direct uses the legacy tunnel. See docs/layer-network.md")
     parser.add_argument("--advertise", metavar="URL", help="Advertise an existing HTTPS reverse proxy and skip the automatic peer tunnel")
     parser.add_argument("--listen-port", type=int, metavar="N", help="Loopback port targeted by the proxy used with --advertise")
     parser.add_argument("--dht-only", action="store_true", help="Disable Railway peer discovery; use DHT and explicit seeds")
