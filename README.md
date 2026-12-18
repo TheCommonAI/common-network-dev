@@ -179,7 +179,7 @@ Presets 1–2 target Qwen3-8B, presets 3–6 target Qwen3.5-35B-A3B, and preset 
 
 Compatible routes send token IDs at the edges and hidden states between peers. Intermediate activations are compressed to int8 by default (one scale per group of 64 values); this is lossy compression. Older peers can use the compatible legacy path. See [docs/token-id-chain.md](docs/token-id-chain.md) and [docs/network-contract.md](docs/network-contract.md).
 
-Peers normally connect without router configuration or port forwarding. HTTPS/tunnel connectivity is available as a fallback, while compatible peers can establish direct WebRTC data channels through NAT traversal. Direct connectivity is not guaranteed on every network. See [docs/automatic-connectivity.md](docs/automatic-connectivity.md).
+Peers normally connect using encrypted Iroh QUIC without router configuration or port forwarding. Iroh attempts direct connectivity and automatically uses its public relays if necessary. The Common rendezvous directory only exchanges signed peer records; it does not carry inference traffic. See [docs/automatic-connectivity.md](docs/automatic-connectivity.md).
 
 ## Hardware and performance
 
