@@ -173,7 +173,7 @@ class Handler(BaseHTTPRequestHandler):
         conn = response = None
         started = False
         try:
-            payload = json.dumps({"messages": clean, "stream": True, "max_tokens": MAX_TOKENS, "temperature": 0, "artifacts": False, "web_search": False})
+            payload = json.dumps({"messages": clean, "stream": True, "max_tokens": MAX_TOKENS, "temperature": 0, "artifacts": False, "web_search": True})
             conn, response = self.upstream("POST", "/v1/chat/completions", payload, timeout=MODEL_IDLE_SECONDS)
             if response.status != 200:
                 return self.json_response(503, {"error": "The model is not available or the network has incomplete layer coverage."})

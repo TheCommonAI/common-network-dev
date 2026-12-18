@@ -715,7 +715,7 @@ def make_handler(backend, *, max_context: int = DEFAULT_MAX_CONTEXT, metrics=Non
             messages, template_kwargs = req["messages"], req["template_kwargs"]
             max_tokens = req["max_tokens"]
             allow_search = (
-                req["web_search"] and backend.model_name == "Nanbeige4.3-33B"
+                req["web_search"]
                 and os.environ.get("COMMONNET_WEB_SEARCH", "1").strip().lower() not in ("0", "false", "off", "no")
                 and template_kwargs.get("enable_thinking") is False
                 and not {"tools", "chat_template"}.intersection(template_kwargs)
